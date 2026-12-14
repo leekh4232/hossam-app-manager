@@ -11,7 +11,7 @@ use hossam_app_manager::{
     update::{self, Checked},
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, KillTimer, PostQuitMessage, SetTimer,
+    GetForegroundWindow, IsWindowVisible, KillTimer, PostQuitMessage, SetTimer,
 };
 
 use super::{
@@ -20,8 +20,8 @@ use super::{
         repos_page::Load,
         updates_page::{self, Note, Outcome},
     },
-    Action, App, access, balloon, handles, manage, report, save_window, show_panel, sync_edits,
-    with,
+    Action, App, Next, access, balloon, handles, manage, report, save_window, show_panel,
+    sync_edits, with,
 };
 use crate::dialog;
 
@@ -215,11 +215,15 @@ pub fn check_done() {
         let saved = app.store.save_state(&app.shared.state);
         let fresh = updates_page::fresh(&app.shared.state);
         let apps = model::apps(&app.shared.config.items);
-        let auto: Vec<String> = apps
+        let mut auto: Vec<String> = apps
             .into_iter()
             .filter(|app| (all || app.auto_update) && fresh.contains(&app.id))
             .map(|app| app.id.clone())
             .collect();
+        app.update_self = all && fresh.iter().any(|id| id == selfupdate::ID);
+        if app.update_self {
+            auto.push(selfupdate::ID.into());
+        }
         let text = app.panel.updates.title(&app.shared.state);
         let auto = if app.panel.backup.running() {
             Vec::new()
@@ -351,14 +355,26 @@ pub fn reverted(id: String, result: Result<(PathBuf, Option<model::Installed>), 
     with(|app| app.panel.updates.notes.insert(id, note));
 }
 
+/// 다시 시작하면 잃거나 끊기는 일을 하고 있다.
+fn busy(app: &App) -> bool {
+    app.panel.page == Page::Form
+        || app.panel.backup.running()
+        || app.panel.repos.syncing()
+        || app.ai.busy()
+}
+
 /// `ready`는 받아 둔 이 프로그램의 새 버전이다.
 pub fn install_done(ready: Option<String>) {
-    if ready.is_some() {
+    // 묻지 않고 받은 버전은 방해되지 않을 때만 바꾼다. 아니면 다음에 켤 때 다시 한다.
+    let later = with(|app| std::mem::take(&mut app.update_self) && busy(app)) == Some(true);
+    if let Some(version) = ready.filter(|_| !later) {
+        // SAFETY: 조회만 한다.
+        let show = handles().is_some_and(|(panel, ..)| unsafe { IsWindowVisible(panel) }.as_bool());
         save_window();
         with(|app| {
             app.panel.updates.install_done();
             app.panel.repos.stop_and_wait();
-            app.next = ready;
+            app.next = Some(Next { version, show });
         });
         // SAFETY: 메시지 루프를 끝낸다. 남은 일은 commands가 한다.
         unsafe { PostQuitMessage(0) };

@@ -6,6 +6,7 @@
 
 mod access;
 mod ai;
+mod drag;
 mod manage;
 mod updates;
 
@@ -119,6 +120,8 @@ const EDITS: usize = 6;
 
 /// 키보드로 트레이 아이콘을 골랐을 때의 알림(shellapi.h).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+/// 왼쪽 단추를 누르고 있다(winuser.h).
+const MK_LBUTTON: usize = 1;
 
 /// 다른 스레드가 보낸 `Event`가 있다.
 const WM_WAKE: u32 = WM_APP + 1;
@@ -156,6 +159,9 @@ pub enum Action {
     Delete(String),
     Shift(String, isize),
     ToggleLine(String),
+    /// "자주 쓰는 앱"에 등록하거나 뺀다.
+    Pin(String),
+    Unpin(String),
     FormKind(Kind),
     /// 이 번호의 입력 칸.
     Field(usize),
@@ -314,10 +320,21 @@ struct App {
     clicked: Option<Action>,
     /// 고른 항목을 연달아 다시 눌렀다. 단추를 놓을 때 연다.
     twice: bool,
+    /// 왼쪽 단추로 누르고 있는 항목과 누른 자리. 여기서 멀어지면 끌기가 된다.
+    pressed: Option<(Action, POINT)>,
     /// 켤 때 하기로 한 업데이트가 남아 있다.
     update_all: bool,
+    /// 이 프로그램의 새 버전을 묻지 않고 받는 중이다.
+    update_self: bool,
     /// 화면을 닫은 뒤에 바꿀 이 프로그램의 새 버전.
-    next: Option<String>,
+    next: Option<Next>,
+}
+
+/// 이 프로그램을 바꿀 새 버전.
+pub struct Next {
+    pub version: String,
+    /// 바꾼 뒤에 창을 연다.
+    pub show: bool,
 }
 
 thread_local! {
@@ -363,13 +380,15 @@ pub enum Start {
     Normal,
     /// 창을 열지 않고 트레이에서 시작한다.
     Tray,
-    /// 자체 업데이트로 막 바뀌었다.
-    Updated,
+    /// 자체 업데이트로 막 바뀌었다. 창이 열려 있었으면 다시 연다.
+    Updated {
+        show: bool,
+    },
 }
 
 /// 종료할 때까지 돌아오지 않는다. `auto_run`이면 함께 실행하기로 한 앱도 켠다.
 /// 이 프로그램을 바꿀 새 버전을 받아 두고 끝났으면 그 버전을 돌려준다.
-pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<Option<String>> {
+pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<Option<Next>> {
     let config = store.load_config()?.unwrap_or_default();
     let mut state = store.load_state()?;
     // 자체 업데이트를 마쳤으면 찾아 둔 새 버전이 지금 이 버전이다.
@@ -380,8 +399,10 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
     let show = match start {
         Start::Normal => config.settings.show_panel_on_startup,
         Start::Tray => false,
-        Start::Updated => true,
+        Start::Updated { show } => show,
     };
+
+    let updated = matches!(start, Start::Updated { .. });
 
     // SAFETY: 이 스레드에서만 창을 만들고 메시지를 처리한다. 넘기는 값은 호출이 끝날 때까지 살아 있다.
     unsafe {
@@ -478,7 +499,7 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
         let gfx = Gfx::new()?;
         let theme = Theme::system();
         // 자체 업데이트로 다시 켜졌으면 다른 앱은 방금 업데이트했다.
-        let update_all = config.settings.update_on_startup && start != Start::Updated;
+        let update_all = config.settings.update_on_startup && !updated;
         let backup = BackupPage::new(store.base(), &exe);
         let updates = UpdatesPage::new(store.base());
         let app = App {
@@ -512,6 +533,8 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
             hotkeys: Vec::new(),
             clicked: None,
             twice: false,
+            pressed: None,
+            update_self: false,
             update_all,
             next: None,
         };
@@ -534,7 +557,7 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
         }
         updates::start_timer();
         ai::start_server();
-        if start == Start::Updated {
+        if updated {
             selfupdate::ready();
             let title = concat!("버전 ", env!("CARGO_PKG_VERSION"), "로 바꿨습니다");
             let text = "문제가 있으면 소개 페이지에서 이전 버전을 받을 수 있습니다.";
@@ -594,6 +617,13 @@ unsafe fn message_loop(panel: HWND, menu: HWND, edits: &[HWND]) -> Result<()> {
             let alt = message.message == WM_SYSKEYDOWN;
             if (alt || message.message == WM_KEYDOWN) && (on_panel || message.hwnd == menu) {
                 let key = VIRTUAL_KEY(message.wParam.0 as u16);
+                // 끄는 동안에는 Esc로 그만두기만 한다.
+                if on_panel && drag::active() {
+                    if key == VK_ESCAPE {
+                        drag::cancel(panel);
+                    }
+                    continue;
+                }
                 if on_panel && manage::capture(key) {
                     redraw(panel);
                     continue;
@@ -795,6 +825,8 @@ fn perform(action: Action) {
         Action::Delete(id) => manage::delete(&id),
         Action::Shift(id, delta) => manage::shift(&id, delta),
         Action::ToggleLine(id) => manage::toggle_line(&id),
+        Action::Pin(id) => manage::pin(&id, None),
+        Action::Unpin(id) => manage::unpin(&id),
         Action::FormKind(kind) => {
             manage::draft(|draft| draft.kind = kind);
             sync_edits();
@@ -1743,7 +1775,11 @@ extern "system" fn window_proc(
                 LRESULT(brush.0 as isize)
             }
             WM_MOUSEMOVE => {
-                mouse_moved(window, point(lparam));
+                let at = point(lparam);
+                let held = wparam.0 & MK_LBUTTON != 0;
+                if !is_panel || !drag::moved(window, at, held) {
+                    mouse_moved(window, at);
+                }
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
@@ -1755,6 +1791,7 @@ extern "system" fn window_proc(
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if is_panel => {
                 let at = point(lparam);
                 let action = action_at(window, at);
+                drag::pressed(action.clone(), at);
                 with(|app| {
                     // 첫 번째 누름에 화면이 바뀌었으면 고른 항목과 다르다.
                     app.twice = message == WM_LBUTTONDBLCLK
@@ -1769,6 +1806,12 @@ extern "system" fn window_proc(
                     SetCapture(window);
                     redraw(window);
                 }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP if is_panel && drag::dropped(window) => LRESULT(0),
+            // 다른 창이 마우스를 가져갔다.
+            WM_CAPTURECHANGED if is_panel => {
+                drag::cancel(window);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -1869,7 +1912,11 @@ extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_TIMER if is_panel => {
-                updates::tick();
+                if wparam.0 == drag::TIMER {
+                    drag::tick(window);
+                } else {
+                    updates::tick();
+                }
                 LRESULT(0)
             }
             WM_TRAY => {

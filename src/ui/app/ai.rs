@@ -114,6 +114,13 @@ pub struct Ai {
     serving: bool,
 }
 
+impl Ai {
+    /// 답을 기다리는 AI가 있다.
+    pub fn busy(&self) -> bool {
+        !self.queue.is_empty() || !self.waits.is_empty()
+    }
+}
+
 // ── 연결 ───────────────────────────────────────────────
 
 /// AI 제어를 켰으면 연결을 받기 시작한다.

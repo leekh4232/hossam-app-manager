@@ -73,8 +73,8 @@ pub fn download(
 }
 
 /// 받아 둔 exe로 바꾸고 켠다. 화면을 닫고 실행 중 표시를 놓은 뒤에 부른다.
-/// 오류를 돌려줄 때는 이전 버전의 파일로 되돌린 뒤다.
-pub fn switch(store: &Store, exe: &Path) -> Result<()> {
+/// `show`가 아니면 새 버전이 창을 열지 않는다. 오류를 돌려줄 때는 이전 버전의 파일로 되돌린 뒤다.
+pub fn switch(store: &Store, exe: &Path, show: bool) -> Result<()> {
     let (data, work, old) = (store.data_dir(), work(store), old_exe(exe));
     // 새 버전이 저장 형식을 바꾸면 이전 버전은 읽지 못한다.
     for name in DATA {
@@ -93,7 +93,7 @@ pub fn switch(store: &Store, exe: &Path) -> Result<()> {
         install::shift(&old, exe)?;
         return Err(error).context("새 exe를 넣지 못했습니다");
     }
-    let Err(error) = start(exe) else {
+    let Err(error) = start(exe, show) else {
         return Ok(());
     };
     let restore = || -> Result<()> {
@@ -116,12 +116,13 @@ pub fn switch(store: &Store, exe: &Path) -> Result<()> {
 }
 
 /// 새 버전을 켜고 화면까지 준비했다고 알릴 때까지 기다린다.
-fn start(exe: &Path) -> Result<()> {
+fn start(exe: &Path, show: bool) -> Result<()> {
     // SAFETY: 이름은 정적 문자열이고 핸들은 이 함수가 끝날 때까지 살아 있다.
     unsafe {
         let ready = CreateEventW(None, true, false, READY)?;
         let result = (|| {
-            let mut child = Command::new(exe).arg(FLAG).spawn()?;
+            let tray = (!show).then_some("--tray");
+            let mut child = Command::new(exe).arg(FLAG).args(tray).spawn()?;
             let handles = [ready, HANDLE(child.as_raw_handle())];
             match WaitForMultipleObjects(&handles, false, LIMIT) {
                 WAIT_OBJECT_0 => Ok(()),

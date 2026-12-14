@@ -17,4 +17,4 @@ mod theme;
 mod updates_page;
 mod widgets;
 
-pub use app::{SingleInstance, Start, run};
+pub use app::{Next, SingleInstance, Start, run};

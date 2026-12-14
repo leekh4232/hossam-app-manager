@@ -40,6 +40,8 @@ pub mod glyph {
     pub const CODE: &str = "\u{e943}";
     pub const TERMINAL: &str = "\u{e756}";
     pub const ROBOT: &str = "\u{e99a}";
+    pub const PIN: &str = "\u{e718}";
+    pub const UNPIN: &str = "\u{e77a}";
     pub const SHIELD: &str = "\u{ea18}";
 }
 

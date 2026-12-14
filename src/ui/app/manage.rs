@@ -298,7 +298,24 @@ pub fn toggle_line(id: &str) {
     }));
 }
 
-fn reveal(id: &str) {
+pub fn pin(id: &str, before: Option<&str>) {
+    let done = report(change(|_, config| edit::pin(config, id, before)));
+    if done.is_some() {
+        access::announce("자주 쓰는 앱에 등록했습니다");
+    }
+}
+
+pub fn unpin(id: &str) {
+    let done = report(change(|_, config| {
+        edit::unpin(config, id);
+        Ok(())
+    }));
+    if done.is_some() {
+        access::announce("자주 쓰는 앱에서 뺐습니다");
+    }
+}
+
+pub fn reveal(id: &str) {
     with(|app| {
         // 검색 결과에서는 순서가 그대로라 고른 줄만 남긴다.
         let kind = app.shared.list.iter().find(|x| x.id == id).map(|x| x.kind);

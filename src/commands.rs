@@ -46,10 +46,13 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             };
             let start = match args.first().map(String::as_str) {
                 None => ui::Start::Normal,
-                Some(selfupdate::FLAG) => ui::Start::Updated,
+                Some(selfupdate::FLAG) => ui::Start::Updated {
+                    show: !args.iter().any(|arg| arg == "--tray"),
+                },
                 Some(_) => ui::Start::Tray,
             };
-            if start != ui::Start::Updated {
+            let updated = matches!(start, ui::Start::Updated { .. });
+            if !updated {
                 selfupdate::clean(&store, &exe);
             }
             for text in install::recover_all(&store) {
@@ -58,11 +61,11 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             // PStart에서 막 옮겼으면 그 앱들은 PStart가 이미 실행했을 수 있다.
             let imported = first_run(&store)?;
             let skip = args.iter().any(|arg| arg == "--no-auto-run");
-            let auto_run = !imported && !skip && start != ui::Start::Updated;
-            if let Some(version) = ui::run(store, exe.clone(), start, auto_run)? {
+            let auto_run = !imported && !skip && !updated;
+            if let Some(next) = ui::run(store, exe.clone(), start, auto_run)? {
                 // 새 버전이 실행 중 표시를 차지할 수 있게 놓아준다.
                 drop(only);
-                replace_self(&Store::new(base), &exe, &version)?;
+                replace_self(&Store::new(base), &exe, next)?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -81,14 +84,14 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
 }
 
 /// 받아 둔 새 버전으로 바꾼다. 켜지지 않으면 이유를 알리고 이전 버전을 다시 켠다.
-fn replace_self(store: &Store, exe: &Path, version: &str) -> Result<()> {
-    let Err(error) = selfupdate::switch(store, exe) else {
+fn replace_self(store: &Store, exe: &Path, next: ui::Next) -> Result<()> {
+    let Err(error) = selfupdate::switch(store, exe, next.show) else {
         return Ok(());
     };
     // 같은 버전을 다시 권하지 않는다.
     let mut state = store.load_state()?;
     let record = state.apps.entry(selfupdate::ID.into()).or_default();
-    record.skipped = version.into();
+    record.skipped = next.version;
     store.save_state(&state)?;
     std::process::Command::new(exe).spawn()?;
     dialog::error(false, &format!("{error:#}"));

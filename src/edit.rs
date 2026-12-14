@@ -291,6 +291,57 @@ pub fn remove(config: &mut Config, id: &str) {
     remove_app(config, id);
     config.folders.retain(|x| x.id != id);
     config.sites.retain(|x| x.id != id);
+    config.frequent.pinned.retain(|x| x != id);
+    config.frequent.hidden.retain(|x| x != id);
+}
+
+/// "자주 쓰는 앱"에 등록한다. 이미 있으면 자리만 옮긴다. `before`가 없으면 맨 뒤에 넣는다.
+pub fn pin(config: &mut Config, id: &str, before: Option<&str>) -> Result<()> {
+    const MAX: usize = 10;
+    let apps = model::apps(&config.items);
+    let pinned = &mut config.frequent.pinned;
+    pinned.retain(|x| x != id && apps.iter().any(|app| app.id == *x));
+    if pinned.len() >= MAX {
+        bail!(
+            "자주 쓰는 앱은 {MAX}개까지 등록할 수 있습니다.\n\n\
+             등록한 앱을 하나 뺀 뒤에 다시 해 보세요."
+        );
+    }
+    let place = pinned.iter().position(|x| Some(&**x) == before);
+    pinned.insert(place.unwrap_or(pinned.len()), id.into());
+    config.frequent.hidden.retain(|x| x != id);
+    Ok(())
+}
+
+/// "자주 쓰는 앱"에서 뺀다. 많이 실행해도 다시 나오지 않는다.
+pub fn unpin(config: &mut Config, id: &str) {
+    config.frequent.pinned.retain(|x| x != id);
+    if !config.frequent.hidden.iter().any(|x| x == id) {
+        config.frequent.hidden.push(id.into());
+    }
+}
+
+/// `target`의 바로 앞이나 뒤로 옮긴다. 다른 그룹에 놓으면 그 그룹에 들어간다.
+pub fn move_to(config: &mut Config, id: &str, target: &str, after: bool) -> bool {
+    if id == target {
+        return false;
+    }
+    if parent(&mut config.items, target).is_some() {
+        let Some((list, index)) = parent(&mut config.items, id) else {
+            return false;
+        };
+        let app = list.remove(index);
+        if let Some((list, index)) = parent(&mut config.items, target) {
+            list.insert(index + usize::from(after), app);
+        }
+        prune(&mut config.items);
+        return true;
+    }
+    move_in(&mut config.folders, id, target, after, |x| {
+        (&x.id, &mut x.group)
+    }) || move_in(&mut config.sites, id, target, after, |x| {
+        (&x.id, &mut x.group)
+    })
 }
 
 /// 위(-1)나 아래(1)로 한 칸 옮긴다. 앱은 구분선이나 그룹과도 자리를 바꾼다.
@@ -396,6 +447,25 @@ fn put<T>(list: &mut Vec<T>, new: T, moved: bool, key: impl Fn(&T) -> (&String, 
         .rposition(|x| key(x).1 == key(&new).1)
         .map_or(list.len(), |index| index + 1);
     list.insert(place, new);
+}
+
+fn move_in<T>(
+    list: &mut Vec<T>,
+    id: &str,
+    target: &str,
+    after: bool,
+    key: impl Fn(&mut T) -> (&String, &mut String),
+) -> bool {
+    let mut find = |id: &str| list.iter_mut().position(|x| key(x).0 == id);
+    let (Some(from), Some(to)) = (find(id), find(target)) else {
+        return false;
+    };
+    let group = key(&mut list[to]).1.clone();
+    let mut item = list.remove(from);
+    *key(&mut item).1 = group;
+    let to = if from < to { to - 1 } else { to };
+    list.insert(to + usize::from(after), item);
+    true
 }
 
 /// 같은 그룹 안에서만 옮긴다.
@@ -530,6 +600,67 @@ mod tests {
         remove(&mut config, "b");
         remove(&mut config, "s2");
         assert_eq!(ids(&config), ["a", "c|", "s3", "s1"]);
+    }
+
+    #[test]
+    fn 끌어다_놓은_자리로_옮긴다() {
+        let mut config = config();
+        // 구분선 위의 항목 뒤에 놓으면 구분선 위에 남는다.
+        assert!(move_to(&mut config, "c", "a", true));
+        assert_eq!(ids(&config)[..3], ["a", "c|", "b"]);
+        // 다른 그룹에 놓으면 그 그룹에 들어가고, 빈 그룹은 사라진다.
+        assert!(move_to(&mut config, "a", "b", false));
+        assert_eq!(ids(&config)[..3], ["c|", "a", "b"]);
+        assert_eq!(catalog::entries(&config)[1].group, "도구");
+        assert!(move_to(&mut config, "a", "c", false) && move_to(&mut config, "b", "c", true));
+        assert_eq!(ids(&config)[..3], ["a", "c", "b|"]);
+        assert!(!config.items.iter().any(|x| matches!(x, Item::Group(_))));
+
+        assert!(move_to(&mut config, "s2", "s3", false));
+        assert_eq!(ids(&config)[3..], ["s1", "s2", "s3"]);
+        assert_eq!(config.sites[1].group, "개발");
+        assert!(move_to(&mut config, "s1", "s3", true));
+        assert_eq!(ids(&config)[3..], ["s2", "s3", "s1"]);
+
+        let before = config.clone();
+        assert!(!move_to(&mut config, "a", "a", true));
+        assert!(!move_to(&mut config, "a", "s1", true));
+        assert!(!move_to(&mut config, "s1", "a", true));
+        assert!(!move_to(&mut config, "없음", "a", true));
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn 자주_쓰는_앱에_등록하고_뺀다() {
+        let mut config = config();
+        for id in ["a", "b"] {
+            pin(&mut config, id, None).unwrap();
+        }
+        pin(&mut config, "c", Some("b")).unwrap();
+        assert_eq!(config.frequent.pinned, ["a", "c", "b"]);
+        pin(&mut config, "b", Some("a")).unwrap();
+        assert_eq!(config.frequent.pinned, ["b", "a", "c"]);
+
+        unpin(&mut config, "a");
+        unpin(&mut config, "a");
+        assert_eq!(config.frequent.pinned, ["b", "c"]);
+        assert_eq!(config.frequent.hidden, ["a"]);
+        pin(&mut config, "a", None).unwrap();
+        assert!(config.frequent.hidden.is_empty());
+        remove(&mut config, "b");
+        assert_eq!(config.frequent.pinned, ["c", "a"]);
+
+        for index in 0..9 {
+            config.items.push(Item::App(App {
+                id: index.to_string(),
+                ..App::default()
+            }));
+        }
+        for index in 0..8 {
+            pin(&mut config, &index.to_string(), None).unwrap();
+        }
+        assert!(pin(&mut config, "8", None).is_err());
+        assert!(pin(&mut config, "a", Some("c")).is_ok());
     }
 
     #[test]

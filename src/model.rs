@@ -22,6 +22,26 @@ pub struct Config {
     pub folders: Vec<Folder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sites: Vec<Site>,
+    #[serde(default, skip_serializing_if = "Frequent::is_empty")]
+    pub frequent: Frequent,
+}
+
+/// "자주 쓰는 앱"에서 사용자가 정한 것. 남는 자리는 많이 실행한 앱으로 채운다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct Frequent {
+    /// 등록한 앱의 id. 화면에 나오는 순서다.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
+    /// 뺀 앱의 id. 많이 실행해도 나오지 않는다.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
+}
+
+impl Frequent {
+    fn is_empty(&self) -> bool {
+        self.pinned.is_empty() && self.hidden.is_empty()
+    }
 }
 
 impl Default for Config {
@@ -32,6 +52,7 @@ impl Default for Config {
             items: Vec::new(),
             folders: Vec::new(),
             sites: Vec::new(),
+            frequent: Frequent::default(),
         }
     }
 }

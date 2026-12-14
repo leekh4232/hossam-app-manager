@@ -1,6 +1,6 @@
 //! 앱, 폴더, 사이트를 한 줄로 늘어놓은 목록과 검색. 패널, 트레이 메뉴, MCP가 함께 쓴다.
 
-use crate::model::{Config, Item, State};
+use crate::model::{Config, Frequent, Item, State};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -83,16 +83,28 @@ fn add_apps(items: &[Item], group: &str, list: &mut Vec<Entry>) {
     }
 }
 
-/// 많이 실행한 앱부터 `limit`개. 한 번도 실행하지 않은 앱은 넣지 않는다.
-pub fn frequent<'a>(list: &'a [Entry], state: &State, limit: usize) -> Vec<&'a Entry> {
+/// 등록한 앱을 먼저 놓고, `AUTO`개가 될 때까지 많이 실행한 앱으로 채운다.
+/// 뺀 앱과 한 번도 실행하지 않은 앱은 채우지 않는다.
+pub fn frequent<'a>(list: &'a [Entry], chosen: &Frequent, state: &State) -> Vec<&'a Entry> {
+    const AUTO: usize = 5;
     let count = |entry: &Entry| state.apps.get(&entry.id).map_or(0, |app| app.run_count);
-    let mut apps: Vec<_> = list
+    let apps = || list.iter().filter(|entry| entry.kind == Kind::App);
+    let mut shown: Vec<_> = chosen
+        .pinned
         .iter()
-        .filter(|entry| entry.kind == Kind::App && count(entry) > 0)
+        .filter_map(|id| apps().find(|entry| entry.id == *id))
         .collect();
-    apps.sort_by_key(|entry| std::cmp::Reverse(count(entry)));
-    apps.truncate(limit);
-    apps
+    let mut rest: Vec<_> = apps()
+        .filter(|entry| {
+            count(entry) > 0
+                && !chosen.pinned.contains(&entry.id)
+                && !chosen.hidden.contains(&entry.id)
+        })
+        .collect();
+    rest.sort_by_key(|entry| std::cmp::Reverse(count(entry)));
+    rest.truncate(AUTO.saturating_sub(shown.len()));
+    shown.extend(rest);
+    shown
 }
 
 /// 검색어가 이름에 들어 있는지 본다. 초성만 입력해도 찾고, 사이트는 주소도 찾는다.
@@ -184,7 +196,19 @@ mod tests {
         state.record("z", "2026-12-14T09:00:00".into());
         state.record("ham", "2026-12-14T09:00:00".into());
         let list = entries(&config());
-        let ids: Vec<_> = frequent(&list, &state, 5).iter().map(|e| &*e.id).collect();
-        assert_eq!(ids, ["z"]);
+        let ids = |chosen: &Frequent| -> Vec<&str> {
+            let shown = frequent(&list, chosen, &state);
+            shown.into_iter().map(|entry| &*entry.id).collect()
+        };
+        assert_eq!(ids(&Frequent::default()), ["z"]);
+
+        // 등록한 앱은 실행한 적이 없어도 앞에 나오고, 뺀 앱은 나오지 않는다.
+        let mut chosen = Frequent {
+            pinned: vec!["없는 앱".into(), "p".into()],
+            hidden: Vec::new(),
+        };
+        assert_eq!(ids(&chosen), ["p", "z"]);
+        chosen.hidden.push("z".into());
+        assert_eq!(ids(&chosen), ["p"]);
     }
 }

@@ -1,5 +1,7 @@
 //! 주 창의 내용.
 
+pub mod drag;
+
 use std::rc::Rc;
 
 use hossam_app_manager::catalog::{self, Entry, Kind};
@@ -23,6 +25,10 @@ use super::{
 pub const TITLE_HEIGHT: f32 = 40.0;
 /// 제목 줄 오른쪽의 단추 두 개. 이 자리는 창을 끄는 데 쓰지 않는다.
 pub const TITLE_BUTTONS: f32 = 92.0;
+
+/// "자주 쓰는 앱"의 한 줄에 놓는 개수와 줄의 높이.
+const COLUMNS: usize = 5;
+const TILE: f32 = 80.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -55,6 +61,9 @@ pub struct Panel {
     rows: Vec<Row>,
     /// 다음에 그릴 때 이 항목을 고르고 보이게 한다.
     reveal: Option<String>,
+    /// "자주 쓰는 앱"을 마지막으로 그린 자리.
+    tiles: Rect,
+    drag: Option<drag::Drag>,
 }
 
 struct Row {
@@ -101,6 +110,8 @@ impl Panel {
             scroll: Scroll::default(),
             rows: Vec::new(),
             reveal: None,
+            tiles: Rect::default(),
+            drag: None,
         }
     }
 
@@ -239,6 +250,7 @@ impl Panel {
         self.ui.glyph(glyph::SEARCH, Font::Icon, area, theme.sub);
 
         let mut y = 94.0;
+        self.tiles = Rect::default();
         if self.idle() {
             self.draw_tabs(shared, width, y);
             y += 38.0;
@@ -268,6 +280,7 @@ impl Panel {
         self.reveal_row();
         self.draw_rows(shared, width);
         self.draw_bar(bar, width);
+        self.draw_drag(shared, width);
     }
 
     fn reveal_row(&mut self) {
@@ -398,26 +411,39 @@ impl Panel {
     }
 
     fn draw_frequent(&mut self, shared: &Shared, width: f32, y: f32) -> f32 {
-        let ink = self.ui.theme.ink;
-        let top = catalog::frequent(&shared.list, &shared.state, 5);
-        if top.is_empty() {
+        let theme = self.ui.theme;
+        if !shared.list.iter().any(|entry| entry.kind == Kind::App) {
             return y;
         }
+        let top = catalog::frequent(&shared.list, &shared.config.frequent, &shared.state);
         widgets::label(&self.ui, "자주 쓰는 앱", y + 16.0, width);
-        let y = y + 40.0;
-        let each = (width - 36.0) / 5.0;
+        // 비어 있어도 앱을 끌어다 놓을 자리는 남긴다.
+        let height = TILE * top.len().div_ceil(COLUMNS).max(1) as f32;
+        self.tiles = rect(8.0, y, width - 16.0, 40.0 + height);
+        let start = y + 40.0;
+        if top.is_empty() {
+            let area = rect(12.0, start, width - 24.0, TILE - 4.0);
+            let text = "아래 목록의 앱을 여기로 끌어다 놓으세요.";
+            self.ui.canvas.border(area, 8.0, 1.0, theme.line);
+            self.ui
+                .canvas
+                .text(text, Font::Body, area, theme.sub, Align::Center);
+        }
+        let pitch = self.tile_pitch();
+        let each = pitch - 4.0;
         for (index, entry) in top.into_iter().enumerate() {
-            let x = 10.0 + (each + 4.0) * index as f32;
-            let area = rect(x, y, each, 76.0);
+            let x = 10.0 + pitch * (index % COLUMNS) as f32;
+            let y = start + TILE * (index / COLUMNS) as f32;
+            let area = rect(x, y, each, TILE - 4.0);
             self.ui.hot(area, 8.0, open(entry, true), false);
             let left = x + (each - 36.0) / 2.0;
             self.ui.entry_icon(shared, entry, left, y + 10.0, 36.0);
             let area = rect(x + 2.0, y + 52.0, each - 4.0, 16.0);
             self.ui
                 .canvas
-                .text(&entry.name, Font::Small, area, ink, Align::Center);
+                .text(&entry.name, Font::Small, area, theme.ink, Align::Center);
         }
-        y + 76.0
+        start + height - 4.0
     }
 
     fn layout_rows(&mut self, shared: &Shared) {

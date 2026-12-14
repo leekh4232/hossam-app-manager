@@ -7,7 +7,7 @@ use std::{
 };
 
 use hossam_app_manager::{
-    catalog::{Entry, Kind},
+    catalog::{self, Entry, Kind},
     model::OpenWith,
     sync::Mode,
 };
@@ -369,6 +369,14 @@ fn context_rows(shared: &Shared, id: &str) -> Vec<Row> {
             "아래에 구분선 넣기"
         };
         rows.push(command(glyph::REMOVE, text, Action::ToggleLine(id.into())));
+        let frequent = catalog::frequent(&shared.list, &shared.config.frequent, &shared.state);
+        rows.push(Row::Line);
+        rows.push(if frequent.iter().any(|entry| entry.id == id) {
+            let action = Action::Unpin(id.into());
+            command(glyph::UNPIN, "자주 쓰는 앱에서 빼기", action)
+        } else {
+            command(glyph::PIN, "자주 쓰는 앱에 등록", Action::Pin(id.into()))
+        });
     }
     rows.push(Row::Line);
     rows.push(command(glyph::DELETE, "삭제", Action::Delete(id.into())));

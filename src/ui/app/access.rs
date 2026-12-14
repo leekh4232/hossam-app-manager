@@ -284,7 +284,7 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
             Role::Check(settings.update_check == UpdateCheck::Daily),
         ),
         Action::ToggleUpdateOnStartup => (
-            "켤 때 앱 모두 업데이트하기".into(),
+            "켤 때 모두 업데이트하기".into(),
             Role::Check(settings.update_on_startup),
         ),
         Action::ToggleAutoUpdate => (
@@ -392,6 +392,8 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
         Action::RevealBackup => button("백업 폴더 열기"),
         Action::Edit(_) => button("편집"),
         Action::Delete(_) => button("삭제"),
+        Action::Pin(_) => button("자주 쓰는 앱에 등록"),
+        Action::Unpin(_) => button("자주 쓰는 앱에서 빼기"),
         Action::ToggleLine(_) => button("아래 구분선 넣기나 빼기"),
         Action::Field(_) => button(""),
         Action::Browse => button("찾아보기"),
