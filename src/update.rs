@@ -65,7 +65,6 @@ fn known(file: &str) -> Option<Update> {
             )
         },
         "soriamp.exe" => github("leekh4232/soriamp", "SoriAmp-Windows-*.zip", &["*.ini"]),
-        "downtube-windows-x64.exe" => github("leekh4232/downtube", "", &[]),
         "txt2epub-windows-x64.exe" => github("leekh4232/txt2epub", "", &[]),
         "hossam-repo-sync-windows-x64.exe" => github("leekh4232/hossam-repo-sync", "", &[]),
         _ if glob("autohotkey_*_setup.exe", &name) => github("AutoHotkey/AutoHotkey", "", &[]),
