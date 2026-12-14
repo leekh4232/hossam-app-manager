@@ -3,10 +3,14 @@
 mod app;
 mod backup_page;
 mod canvas;
+mod form_page;
 mod icons;
+mod import_page;
 mod menu;
 mod panel;
+mod settings_page;
 mod surface;
 mod theme;
+mod widgets;
 
 pub use app::{SingleInstance, run};

@@ -83,6 +83,8 @@ pub struct App {
     pub run_on_startup: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub hide_from_tray: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hotkey: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -102,6 +104,26 @@ pub struct Folder {
     pub path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hotkey: String,
+    #[serde(default, skip_serializing_if = "OpenWith::is_default")]
+    pub open_with: OpenWith,
+}
+
+/// 폴더를 여는 프로그램.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenWith {
+    #[default]
+    Explorer,
+    VsCode,
+    Terminal,
+}
+
+impl OpenWith {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// 웹 사이트 즐겨찾기.
@@ -113,6 +135,26 @@ pub struct Site {
     pub url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hotkey: String,
+    #[serde(default, skip_serializing_if = "Browser::is_default")]
+    pub browser: Browser,
+}
+
+/// 사이트를 여는 브라우저.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Browser {
+    #[default]
+    Default,
+    Chrome,
+    Edge,
+}
+
+impl Browser {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

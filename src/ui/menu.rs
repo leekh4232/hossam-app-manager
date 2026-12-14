@@ -291,9 +291,20 @@ fn context_rows(shared: &Shared, id: &str) -> Vec<Row> {
         Action::OpenLocation(id.into()),
         Action::CopyTarget(id.into()),
     );
-    match entry.kind {
+    let edit = [
+        Row::Line,
+        command(glyph::EDIT, "편집", Action::Edit(id.into())),
+        command(glyph::UP, "위로 옮기기", Action::Shift(id.into(), -1)),
+        command(glyph::DOWN, "아래로 옮기기", Action::Shift(id.into(), 1)),
+    ];
+    let mut rows = match entry.kind {
         Kind::App => vec![
             command(glyph::WINDOW, "실행", open),
+            command(
+                glyph::SHIELD,
+                "관리자 권한으로 실행",
+                Action::RunAsAdmin(id.into()),
+            ),
             command(glyph::FOLDER, "파일 위치 열기", location),
             command(glyph::FILE, "경로 복사", copy),
         ],
@@ -305,5 +316,17 @@ fn context_rows(shared: &Shared, id: &str) -> Vec<Row> {
             command(glyph::GLOBE, "열기", open),
             command(glyph::FILE, "주소 복사", copy),
         ],
+    };
+    rows.extend(edit);
+    if entry.kind == Kind::App {
+        let text = if entry.line_after {
+            "아래 구분선 빼기"
+        } else {
+            "아래에 구분선 넣기"
+        };
+        rows.push(command(glyph::REMOVE, text, Action::ToggleLine(id.into())));
     }
+    rows.push(Row::Line);
+    rows.push(command(glyph::DELETE, "삭제", Action::Delete(id.into())));
+    rows
 }

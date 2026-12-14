@@ -41,8 +41,9 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             let Some(_only) = ui::SingleInstance::claim()? else {
                 return Ok(ExitCode::SUCCESS);
             };
-            first_run(&store)?;
-            ui::run(store, exe.clone(), args.is_empty())?;
+            // PStart에서 막 옮겼으면 그 앱들은 PStart가 이미 실행했을 수 있다.
+            let imported = first_run(&store)?;
+            ui::run(store, exe.clone(), args.is_empty(), !imported)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("--backup") => make_backup(base, &exe, &args[1..]),
@@ -54,8 +55,8 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     }
 }
 
-/// 저장된 목록이 없고 PStart를 쓰던 폴더라면 가져올지 묻는다.
-fn first_run(store: &Store) -> Result<()> {
+/// 저장된 목록이 없고 PStart를 쓰던 폴더라면 가져올지 묻는다. 가져왔으면 `true`.
+fn first_run(store: &Store) -> Result<bool> {
     if store.load_config()?.is_none()
         && store.base().join("PStart.xml").is_file()
         && dialog::confirm(
@@ -64,8 +65,9 @@ fn first_run(store: &Store) -> Result<()> {
         )
     {
         import_pstart(store, false)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn import_pstart(store: &Store, quiet: bool) -> Result<()> {

@@ -4,6 +4,9 @@
 //! 메시지를 다시 보내는 것이 많다(창 숨기기, 알림 창 등). 그래서 `with`로 상태를 빌린 동안에는
 //! 그런 함수를 부르지 않고, 빌림이 끝난 뒤 `perform`에서 부른다.
 
+mod access;
+mod manage;
+
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -17,8 +20,10 @@ use anyhow::{Context, Result};
 use hossam_app_manager::{
     backup::Report,
     catalog::{self, Entry, Kind},
+    edit::Draft,
+    hotkey::Command,
     launch,
-    model::{Config, State},
+    model::{Browser, Config, OpenWith, State},
     paths,
     store::Store,
 };
@@ -54,14 +59,14 @@ use windows::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-                TrackMouseEvent, VIRTUAL_KEY, VK_APPS, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
-                VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+                TrackMouseEvent, VIRTUAL_KEY, VK_APPS, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2,
+                VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
             },
             Shell::{
-                DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
-                NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
-                NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SetWindowSubclass,
-                Shell_NotifyIconW,
+                DefSubclassProc, DragAcceptFiles, HDROP, NIF_ICON, NIF_INFO, NIF_MESSAGE,
+                NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+                NIM_SETVERSION, NIN_SELECT, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
+                NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
@@ -75,6 +80,7 @@ use super::{
     icons::{self, Pixels},
     menu::{Content, Menu},
     panel::{Page, Panel, TITLE_BUTTONS, TITLE_HEIGHT},
+    settings_page::SettingsPage,
     surface::Surface,
     theme::Theme,
 };
@@ -96,7 +102,9 @@ const PANEL_STYLE: WINDOW_STYLE = WINDOW_STYLE(
         | WS_CLIPCHILDREN.0,
 );
 const PANEL_SIZE: (f32, f32) = (420.0, 700.0);
-const PANEL_MIN: (f32, f32) = (360.0, 560.0);
+const PANEL_MIN: (f32, f32) = (380.0, 572.0);
+/// 검색 칸 하나와 편집 화면의 칸 네 개.
+const EDITS: usize = 5;
 
 /// 키보드로 트레이 아이콘을 골랐을 때의 알림(shellapi.h).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -114,6 +122,7 @@ pub enum Action {
         id: String,
         tile: bool,
     },
+    RunAsAdmin(String),
     OpenLocation(String),
     CopyTarget(String),
     Tab(Kind),
@@ -131,6 +140,40 @@ pub enum Action {
     StartBackup,
     StopBackup,
     RevealBackup,
+    Add(Kind),
+    Edit(String),
+    Delete(String),
+    Shift(String, isize),
+    ToggleLine(String),
+    FormKind(Kind),
+    /// 이 번호의 입력 칸.
+    Field(usize),
+    Browse,
+    Group(String),
+    OpenWith(OpenWith),
+    Browser(Browser),
+    ToggleAutoRun,
+    ToggleHidden,
+    Capture(Slot),
+    Save,
+    ShowImport,
+    Source(usize),
+    Pick(usize),
+    PickAll,
+    Import,
+    ShowSettings,
+    ToggleLogin,
+    ToggleShowPanel,
+    OpenData,
+}
+
+/// 단축키를 정할 수 있는 자리.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Slot {
+    Panel,
+    Menu,
+    /// 편집 중인 항목.
+    Item,
 }
 
 pub enum Event {
@@ -142,6 +185,10 @@ pub enum Event {
     FolderSize(u64),
     BackupProgress(u64, u64, String),
     BackupDone(Result<Report, String>),
+    /// 함께 실행한 앱의 id와 성공 여부.
+    AutoRun(Vec<(String, bool)>),
+    /// 화면 읽기 프로그램에서 누른 동작.
+    Press(Action),
 }
 
 /// 다른 스레드에서 화면 스레드로 소식을 보낸다.
@@ -169,24 +216,30 @@ impl Notifier {
 
 /// 화면들이 함께 보는 자료.
 pub struct Shared {
+    pub config: Config,
     pub list: Vec<Entry>,
     pub state: State,
     pub icons: HashMap<String, Pixels>,
     pub missing: HashSet<String>,
+    /// 다른 프로그램이 써서 등록하지 못한 단축키.
+    pub blocked: HashSet<String>,
+    /// 이 자리의 단축키로 쓸 키를 기다린다.
+    pub capturing: Option<Slot>,
 }
 
 struct App {
     store: Store,
-    config: Config,
     shared: Shared,
     panel: Panel,
     menu: Menu,
-    edit: HWND,
+    edits: [HWND; EDITS],
     edit_font: HFONT,
     edit_brush: HBRUSH,
     notifier: Notifier,
     events: Receiver<Event>,
     icon: HICON,
+    /// 등록한 단축키가 할 일.
+    hotkeys: Vec<Command>,
 }
 
 thread_local! {
@@ -227,8 +280,8 @@ impl Drop for SingleInstance {
     }
 }
 
-/// 종료할 때까지 돌아오지 않는다.
-pub fn run(store: Store, exe: PathBuf, show: bool) -> Result<()> {
+/// 종료할 때까지 돌아오지 않는다. `auto_run`이면 함께 실행하기로 한 앱도 켠다.
+pub fn run(store: Store, exe: PathBuf, show: bool, auto_run: bool) -> Result<()> {
     let config = store.load_config()?.unwrap_or_default();
     let state = store.load_state()?;
     let show = show && config.settings.show_panel_on_startup;
@@ -266,21 +319,25 @@ pub fn run(store: Store, exe: PathBuf, show: bool) -> Result<()> {
             Some(instance),
             None,
         )?;
-        let edit = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("EDIT"),
-            None,
-            WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            0,
-            0,
-            0,
-            0,
-            Some(panel),
-            None,
-            Some(instance),
-            None,
-        )?;
-        let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+        let mut edits = [HWND::default(); EDITS];
+        for (index, edit) in edits.iter_mut().enumerate() {
+            *edit = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("EDIT"),
+                None,
+                WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                0,
+                0,
+                0,
+                0,
+                Some(panel),
+                None,
+                Some(instance),
+                None,
+            )?;
+            let _ = SetWindowSubclass(*edit, Some(edit_proc), index, 0);
+        }
+        DragAcceptFiles(panel, true);
         let corner = DWMWCP_ROUND;
         // Windows 10에는 없는 설정이라 실패해도 된다.
         let _ = DwmSetWindowAttribute(
@@ -310,33 +367,48 @@ pub fn run(store: Store, exe: PathBuf, show: bool) -> Result<()> {
         let app = App {
             shared: Shared {
                 list: catalog::entries(&config),
+                config,
                 state,
                 icons: HashMap::new(),
                 missing: HashSet::new(),
+                blocked: HashSet::new(),
+                capturing: None,
             },
-            panel: Panel::new(Rc::clone(&gfx), panel, theme, backup),
+            panel: Panel::new(
+                Rc::clone(&gfx),
+                panel,
+                theme,
+                backup,
+                SettingsPage::new(exe.clone()),
+            ),
             menu: Menu::new(gfx, menu, theme),
             store,
-            config,
-            edit,
+            edits,
             edit_font: HFONT::default(),
             edit_brush: HBRUSH::default(),
             notifier,
             events,
             icon: HICON(icon.0),
+            hotkeys: Vec::new(),
         };
-        app.load_icons(&exe);
+        app.load_icons(&app.shared.list, vec![(EXE_ICON.into(), exe)]);
         APP.with(|slot| *slot.borrow_mut() = Some(app));
 
         apply_theme();
         place_panel(panel);
         update_edit_font();
-        sync_edit();
+        sync_edits();
+        access::name_edits();
         add_tray_icon();
+        manage::bind_hotkeys();
+        manage::report_blocked();
         if show {
             show_panel();
         }
-        let result = message_loop(panel, menu, edit);
+        if auto_run {
+            manage::auto_run();
+        }
+        let result = message_loop(panel, menu, &edits);
         tray(NIM_DELETE, |_| {});
         APP.with(|slot| slot.borrow_mut().take());
         result
@@ -370,7 +442,7 @@ unsafe fn register(instance: HINSTANCE) -> Result<()> {
     Ok(())
 }
 
-unsafe fn message_loop(panel: HWND, menu: HWND, edit: HWND) -> Result<()> {
+unsafe fn message_loop(panel: HWND, menu: HWND, edits: &[HWND]) -> Result<()> {
     let mut message = MSG::default();
     loop {
         // SAFETY: 메시지 구조체는 이 함수가 갖고 있다.
@@ -381,10 +453,21 @@ unsafe fn message_loop(panel: HWND, menu: HWND, edit: HWND) -> Result<()> {
                 -1 => return Err(windows::core::Error::from_thread().into()),
                 _ => {}
             }
-            let on_panel = message.hwnd == panel || message.hwnd == edit;
-            if message.message == WM_KEYDOWN && (on_panel || message.hwnd == menu) {
+            let on_panel = message.hwnd == panel || edits.contains(&message.hwnd);
+            // Alt와 함께 누른 키는 WM_SYSKEYDOWN으로 온다.
+            let alt = message.message == WM_SYSKEYDOWN;
+            if (alt || message.message == WM_KEYDOWN) && (on_panel || message.hwnd == menu) {
                 let key = VIRTUAL_KEY(message.wParam.0 as u16);
-                if press(on_panel, key) {
+                if on_panel && manage::capture(key) {
+                    redraw(panel);
+                    continue;
+                }
+                let done = if alt {
+                    on_panel && press_alt(key)
+                } else {
+                    press(on_panel, key)
+                };
+                if done {
                     continue;
                 }
             }
@@ -395,13 +478,12 @@ unsafe fn message_loop(panel: HWND, menu: HWND, edit: HWND) -> Result<()> {
 }
 
 impl App {
-    fn load_icons(&self, exe: &Path) {
+    /// `more`는 목록에 없는 그림의 이름과 파일.
+    fn load_icons(&self, list: &[Entry], more: Vec<(String, PathBuf)>) {
         let base = self.store.base();
-        let mut targets = vec![(EXE_ICON.to_string(), exe.to_path_buf())];
+        let mut targets = more;
         targets.extend(
-            self.shared
-                .list
-                .iter()
+            list.iter()
                 .filter(|entry| entry.kind != Kind::Site)
                 .map(|entry| (entry.id.clone(), paths::resolve(base, &entry.target))),
         );
@@ -437,7 +519,7 @@ impl App {
                 Event::BackupProgress(done, total, name) => {
                     self.panel.backup.set_progress((done, total, name));
                 }
-                done @ Event::BackupDone(_) => rest.push(done),
+                other => rest.push(other),
             }
         }
         rest
@@ -451,7 +533,7 @@ fn redraw(hwnd: HWND) {
 }
 
 fn handles() -> Option<(HWND, HWND, HWND)> {
-    with(|app| (app.panel.ui.hwnd, app.menu.ui.hwnd, app.edit))
+    with(|app| (app.panel.ui.hwnd, app.menu.ui.hwnd, app.edits[0]))
 }
 
 /// 고른 동작을 실행한다. 상태를 빌리지 않은 곳에서만 부른다.
@@ -462,8 +544,11 @@ fn perform(action: Action) {
     if !matches!(action, Action::Submenu(_)) {
         hide_menu();
     }
+    manage::end_capture();
+    let page = with(|app| app.panel.page).unwrap_or(Page::Main);
     match action {
-        Action::Open { id, .. } => open(&id),
+        Action::Open { id, .. } => open(&id, false),
+        Action::RunAsAdmin(id) => open(&id, true),
         Action::OpenLocation(id) => {
             let target = with(|app| {
                 let entry = app.shared.list.iter().find(|entry| entry.id == id)?;
@@ -508,18 +593,14 @@ fn perform(action: Action) {
         Action::Quit => quit(),
         Action::ShowBackup => {
             with(|app| {
-                app.panel.page = Page::Backup;
-                app.panel.ui.focus = None;
+                app.panel.open(Page::Backup);
                 app.panel.backup.open(app.notifier.clone());
             });
-            sync_edit();
+            sync_edits();
         }
         Action::Back => {
-            with(|app| {
-                app.panel.page = Page::Main;
-                app.panel.ui.focus = None;
-            });
-            sync_edit();
+            with(|app| app.panel.open(Page::Main));
+            sync_edits();
         }
         Action::PickOutput => {
             let now = with(|app| {
@@ -557,9 +638,50 @@ fn perform(action: Action) {
                 report(launch::open_folder(&dir));
             }
         }
+        Action::Add(kind) => manage::show_form(Draft::new(kind, String::new()), ""),
+        Action::Edit(id) => manage::edit(&id, ""),
+        Action::Delete(id) => manage::delete(&id),
+        Action::Shift(id, delta) => manage::shift(&id, delta),
+        Action::ToggleLine(id) => manage::toggle_line(&id),
+        Action::FormKind(kind) => {
+            manage::draft(|draft| draft.kind = kind);
+            sync_edits();
+            access::name_edits();
+        }
+        Action::Field(index) => manage::focus_field(index),
+        Action::Browse => manage::browse(panel),
+        Action::Group(name) => manage::set_field(super::form_page::GROUP, &name),
+        Action::OpenWith(value) => manage::draft(|draft| draft.open_with = value),
+        Action::Browser(value) => manage::draft(|draft| draft.browser = value),
+        Action::ToggleAutoRun => manage::draft(|draft| draft.run_on_startup ^= true),
+        Action::ToggleHidden => manage::draft(|draft| draft.hide_from_tray ^= true),
+        Action::Capture(slot) => manage::start_capture(slot),
+        Action::Save => manage::save(),
+        Action::ShowImport => manage::show_import(),
+        Action::Source(index) => {
+            with(|app| app.panel.import.set_source(index));
+        }
+        Action::Pick(index) => {
+            with(|app| app.panel.import.toggle(index, &app.shared.config));
+        }
+        Action::PickAll => {
+            with(|app| app.panel.import.toggle_all(&app.shared.config));
+        }
+        Action::Import => manage::import(),
+        Action::ShowSettings => manage::show_settings(),
+        Action::ToggleLogin => manage::toggle_login(),
+        Action::ToggleShowPanel => manage::toggle_show_panel(),
+        Action::OpenData => {
+            if let Some(dir) = with(|app| app.store.data_dir()) {
+                report(launch::open_folder(&dir));
+            }
+        }
     }
     redraw(panel);
     redraw(edit);
+    if let Some(title) = with(|app| (app.panel.page != page).then(|| app.panel.title())).flatten() {
+        access::announce(title);
+    }
 }
 
 fn report<T>(result: Result<T>) -> Option<T> {
@@ -568,12 +690,21 @@ fn report<T>(result: Result<T>) -> Option<T> {
         .ok()
 }
 
-fn open(id: &str) {
-    let Some((base, config)) = with(|app| (app.store.base().to_path_buf(), app.config.clone()))
-    else {
+fn open(id: &str, admin: bool) {
+    let Some((base, config, target)) = with(|app| {
+        let missing = app.shared.missing.contains(id);
+        let entry = app.shared.list.iter().find(|x| missing && x.id == id);
+        let base = app.store.base();
+        let target = entry.map(|entry| paths::resolve(base, &entry.target));
+        (base.to_path_buf(), app.shared.config.clone(), target)
+    }) else {
         return;
     };
-    if report(launch::open(&base, &config, id)) != Some(true) {
+    // USB를 다시 꽂았을 수 있어 한 번 더 확인한다.
+    if target.is_some_and(|target| !target.exists()) {
+        return manage::edit(id, "대상이 없습니다. 위치를 다시 고르세요.");
+    }
+    if report(launch::open(&base, &config, id, admin)) != Some(true) {
         return;
     }
     let saved = with(|app| {
@@ -622,16 +753,15 @@ fn quit() {
 // ── 주 창 ──────────────────────────────────────────────
 
 fn show_panel() {
-    let Some((panel, _, edit)) = handles() else {
+    let Some((panel, ..)) = handles() else {
         return;
     };
-    let typing = with(|app| app.panel.page == Page::Main).unwrap_or(true);
     // SAFETY: 이 스레드의 창이다.
     unsafe {
         let minimized = IsIconic(panel).as_bool();
         let _ = ShowWindow(panel, if minimized { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(panel);
-        let _ = SetFocus(Some(if typing { edit } else { panel }));
+        let _ = SetFocus(focus_target());
     }
 }
 
@@ -741,49 +871,58 @@ fn work_area(point: POINT) -> RECT {
     info.rcWork
 }
 
-/// 검색 입력 칸을 그림에 맞춰 옮기고, 검색이 없는 화면에서는 숨긴다.
-fn sync_edit() {
-    let Some((panel, area, edit, factor)) = with(|app| {
+/// 입력 칸을 그림에 맞춰 옮기고, 지금 화면에 없는 칸은 숨긴다.
+fn sync_edits() {
+    let Some((panel, areas, edits, factor)) = with(|app| {
         let ui = &app.panel.ui;
-        (ui.hwnd, app.panel.edit_area(), app.edit, ui.canvas.scale())
+        (ui.hwnd, app.panel.edits(), app.edits, ui.canvas.scale())
     }) else {
         return;
     };
     let px = |value: f32| (value * factor).round() as i32;
     // SAFETY: 이 스레드의 창이다.
     unsafe {
-        match area {
-            Some(area) => {
-                let _ = SetWindowPos(
-                    edit,
-                    None,
-                    px(area.left),
-                    px(area.top),
-                    px(area.right - area.left),
-                    px(area.bottom - area.top),
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                if GetForegroundWindow() == panel {
-                    let _ = SetFocus(Some(edit));
-                }
-            }
-            None => {
-                if GetForegroundWindow() == panel {
-                    let _ = SetFocus(Some(panel));
-                }
+        for (index, area) in &areas {
+            let _ = SetWindowPos(
+                edits[*index],
+                None,
+                px(area.left),
+                px(area.top),
+                px(area.right - area.left),
+                px(area.bottom - area.top),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            // 화면에 따라 안내 글이 달라진다.
+            let _ = InvalidateRect(Some(edits[*index]), None, true);
+        }
+        // 숨길 칸에 입력 위치가 남지 않게 먼저 옮긴다.
+        if GetForegroundWindow() == panel {
+            let _ = SetFocus(focus_target());
+        }
+        for (index, edit) in edits.into_iter().enumerate() {
+            if !areas.iter().any(|(shown, _)| *shown == index) {
                 let _ = ShowWindow(edit, SW_HIDE);
             }
         }
     }
 }
 
-/// 비어 있는 검색 칸에 안내 글을 그린다. Windows의 기본 안내 글은 어두운 모드에서 거의 보이지 않는다.
+/// 지금 화면에서 글자를 받을 창.
+fn focus_target() -> Option<HWND> {
+    with(|app| match (app.panel.page, &app.panel.ui.focus) {
+        (Page::Main, _) => app.edits[0],
+        (Page::Form, Some(Action::Field(index))) => app.edits[*index],
+        _ => app.panel.ui.hwnd,
+    })
+}
+
+/// 비어 있는 입력 칸에 안내 글을 그린다. Windows의 기본 안내 글은 어두운 모드에서 거의 보이지 않는다.
 extern "system" fn edit_proc(
     edit: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
-    _: usize,
+    index: usize,
     _: usize,
 ) -> LRESULT {
     // SAFETY: 받은 인자를 그대로 넘기고, 빌린 화면 핸들은 바로 돌려준다.
@@ -791,24 +930,36 @@ extern "system" fn edit_proc(
         let result = DefSubclassProc(edit, message, wparam, lparam);
         if message == WM_PAINT
             && GetWindowTextLengthW(edit) == 0
-            && let Some((color, font)) = with(|app| (app.panel.ui.theme.sub, app.edit_font))
+            && let Some((color, font, cue)) =
+                with(|app| (app.panel.ui.theme.sub, app.edit_font, app.panel.cue(index)))
         {
             let dc = GetDC(Some(edit));
             let old = SelectObject(dc, font.into());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, gdi_color(color));
-            let _ = TextOutW(dc, 1, 0, w!("앱, 폴더, 사이트 검색").as_wide());
+            let cue: Vec<u16> = cue.encode_utf16().collect();
+            let _ = TextOutW(dc, 1, 0, &cue);
             SelectObject(dc, old);
             ReleaseDC(Some(edit), dc);
+        }
+        // 마우스로 편집 화면의 칸을 눌렀을 때도 테두리로 표시한다.
+        if message == WM_SETFOCUS && index > 0 {
+            manage::end_capture();
+            if let Some(panel) = with(|app| {
+                app.panel.ui.focus = Some(Action::Field(index));
+                app.panel.ui.hwnd
+            }) {
+                redraw(panel);
+            }
         }
         result
     }
 }
 
 fn update_edit_font() {
-    let Some((edit, name, factor)) = with(|app| {
+    let Some((edits, name, factor)) = with(|app| {
         let canvas = &app.panel.ui.canvas;
-        (app.edit, canvas.text_font(), canvas.scale())
+        (app.edits, canvas.text_font(), canvas.scale())
     }) else {
         return;
     };
@@ -830,12 +981,14 @@ fn update_edit_font() {
             0,
             &name,
         );
-        SendMessageW(
-            edit,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
+        for edit in edits {
+            SendMessageW(
+                edit,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
         if let Some(old) = with(|app| std::mem::replace(&mut app.edit_font, font)) {
             let _ = DeleteObject(old.into());
         }
@@ -844,9 +997,10 @@ fn update_edit_font() {
 
 fn apply_theme() {
     let theme = Theme::system();
-    let Some((panel, menu, edit)) = handles() else {
+    let Some((panel, menu, _)) = handles() else {
         return;
     };
+    let edits = with(|app| app.edits).unwrap_or_default();
     // SAFETY: 이 스레드의 창이다. 어두운 모드 표시는 Windows 10 일부에서 실패해도 된다.
     unsafe {
         let brush = CreateSolidBrush(gdi_color(theme.card));
@@ -868,7 +1022,9 @@ fn apply_theme() {
             );
             redraw(window);
         }
-        let _ = InvalidateRect(Some(edit), None, true);
+        for edit in edits {
+            let _ = InvalidateRect(Some(edit), None, true);
+        }
     }
 }
 
@@ -1013,28 +1169,54 @@ fn backup_done(result: Result<Report, String>) {
         let tell = app.panel.backup.finish(result);
         (tell && !watching, app.panel.backup.succeeded())
     });
-    if let Some((true, good)) = state {
-        tray(NIM_MODIFY, |data| {
-            data.uFlags = NIF_INFO;
-            data.dwInfoFlags = if good { NIIF_INFO } else { NIIF_WARNING };
-            let (title, text) = if good {
-                (
-                    "백업했습니다",
-                    "결과 파일은 폴더 백업 화면에서 열 수 있습니다.",
-                )
-            } else {
-                (
-                    "백업을 확인해 주세요",
-                    "폴더 백업 화면에서 자세한 내용을 볼 수 있습니다.",
-                )
-            };
-            fill_text(&mut data.szInfoTitle, title);
-            fill_text(&mut data.szInfo, text);
+    if let Some((_, good)) = state {
+        access::announce(if good {
+            "백업했습니다"
+        } else {
+            "백업하지 못했거나 멈췄습니다"
         });
+    }
+    if let Some((true, good)) = state {
+        let (title, text) = if good {
+            (
+                "백업했습니다",
+                "결과 파일은 폴더 백업 화면에서 열 수 있습니다.",
+            )
+        } else {
+            (
+                "백업을 확인해 주세요",
+                "폴더 백업 화면에서 자세한 내용을 볼 수 있습니다.",
+            )
+        };
+        balloon(good, title, text);
     }
 }
 
+/// 트레이 아이콘에서 띄우는 알림.
+fn balloon(good: bool, title: &str, text: &str) {
+    tray(NIM_MODIFY, |data| {
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = if good { NIIF_INFO } else { NIIF_WARNING };
+        fill_text(&mut data.szInfoTitle, title);
+        fill_text(&mut data.szInfo, text);
+    });
+}
+
 // ── 입력 ───────────────────────────────────────────────
+
+/// Alt와 함께 누른 화살표는 고른 항목을 옮긴다. 처리했으면 `true`.
+fn press_alt(key: VIRTUAL_KEY) -> bool {
+    let delta = match key {
+        VK_UP => -1,
+        VK_DOWN => 1,
+        _ => return false,
+    };
+    let focus = with(|app| app.panel.ui.focus.clone()).flatten();
+    if let Some(Action::Open { id, tile: false }) = focus {
+        perform(Action::Shift(id, delta));
+    }
+    true
+}
 
 /// 키보드 입력. 처리했으면 `true`.
 fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
@@ -1044,7 +1226,23 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
     // SAFETY: 조회만 한다.
     let back = unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0;
     let window = if on_panel { panel } else { menu };
+    let (page, focus) = with(|app| {
+        let page = on_panel.then_some(app.panel.page);
+        (page, app.surface(window).focus.clone())
+    })
+    .unwrap_or((None, None));
+    let typing = matches!(focus, Some(Action::Field(_)));
     let action = match key {
+        // 입력 칸에서는 커서를 움직이고 글자를 지우고 빈칸을 넣는다.
+        VK_UP | VK_DOWN | VK_SPACE | VK_APPS if typing => return false,
+        VK_DELETE | VK_F2 => match focus {
+            Some(Action::Open { id, .. }) if on_panel => Some(if key == VK_F2 {
+                Action::Edit(id)
+            } else {
+                Action::Delete(id)
+            }),
+            _ => return false,
+        },
         VK_UP | VK_DOWN => {
             let delta = if key == VK_UP { -1 } else { 1 };
             with(|app| {
@@ -1057,7 +1255,14 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
             None
         }
         VK_TAB if on_panel => {
-            with(|app| app.panel.ui.tab(back));
+            with(|app| {
+                app.panel.ui.tab(back);
+                // 검색 칸이 없는 화면에서는 끝에서 바로 처음으로 돌아간다.
+                if app.panel.ui.focus.is_none() && page != Some(Page::Main) {
+                    app.panel.ui.tab(back);
+                }
+            });
+            manage::apply_focus();
             None
         }
         VK_TAB => {
@@ -1072,7 +1277,7 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
             }
         })
         .flatten(),
-        VK_SPACE => match with(|app| app.surface(window).focus.clone()).flatten() {
+        VK_SPACE => match focus {
             Some(action) => Some(action),
             // 검색어를 쓰는 중이면 빈칸을 입력한다.
             None => return false,
@@ -1097,9 +1302,8 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
             None
         }
         VK_ESCAPE if on_panel => {
-            let backup = with(|app| app.panel.page == Page::Backup).unwrap_or(false);
             // SAFETY: 이 스레드의 창이다.
-            if backup {
+            if page != Some(Page::Main) {
                 Some(Action::Back)
             } else if unsafe { GetWindowTextLengthW(edit) } > 0 {
                 let _ = unsafe { SetWindowTextW(edit, w!("")) };
@@ -1126,7 +1330,10 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
     };
     match action {
         Some(action) => perform(action),
-        None => redraw(window),
+        None => {
+            redraw(window);
+            access::focus_changed(window);
+        }
     }
     true
 }
@@ -1154,7 +1361,7 @@ fn mouse_moved(window: HWND, at: POINT) {
     let changed = with(|app| {
         let factor = app.surface(window).canvas.scale();
         let (x, y) = (at.x as f32 / factor, at.y as f32 / factor);
-        if window == app.panel.ui.hwnd && app.panel.drag(y) {
+        if window == app.panel.ui.hwnd && app.panel.scroll().is_some_and(|scroll| scroll.drag(y)) {
             return true;
         }
         let ui = app.surface(window);
@@ -1235,7 +1442,7 @@ extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_SIZE if is_panel => {
-                sync_edit();
+                sync_edits();
                 redraw(window);
                 LRESULT(0)
             }
@@ -1251,15 +1458,29 @@ extern "system" fn window_proc(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 update_edit_font();
-                sync_edit();
+                sync_edits();
                 redraw(window);
                 LRESULT(0)
             }
             WM_SETFOCUS if is_panel => {
-                let edit = with(|app| (app.panel.page == Page::Main).then_some(app.edit));
-                if let Some(edit) = edit.flatten() {
-                    let _ = SetFocus(Some(edit));
+                let target = focus_target();
+                if target != Some(window) {
+                    let _ = SetFocus(target);
                 }
+                LRESULT(0)
+            }
+            WM_ACTIVATE if is_panel => {
+                if wparam.0 as u16 == WA_INACTIVE as u16 {
+                    manage::end_capture();
+                }
+                default()
+            }
+            WM_HOTKEY if is_panel => {
+                manage::hotkey_pressed(wparam.0);
+                LRESULT(0)
+            }
+            WM_DROPFILES if is_panel => {
+                manage::dropped(HDROP(wparam.0 as *mut _));
                 LRESULT(0)
             }
             WM_ACTIVATE if !is_panel => {
@@ -1272,8 +1493,16 @@ extern "system" fn window_proc(
                 let edit = HWND(lparam.0 as *mut _);
                 let mut text = vec![0; GetWindowTextLengthW(edit) as usize + 1];
                 let length = GetWindowTextW(edit, &mut text) as usize;
-                let query = String::from_utf16_lossy(&text[..length]);
-                with(|app| app.panel.set_query(query));
+                let text = String::from_utf16_lossy(&text[..length]);
+                with(|app| {
+                    if edit == app.edits[0] {
+                        app.panel.set_query(text);
+                    } else if let Some(index) = app.edits.iter().position(|x| *x == edit)
+                        && let Some(form) = &mut app.panel.form
+                    {
+                        form.set_field(index, text);
+                    }
+                });
                 redraw(window);
                 LRESULT(0)
             }
@@ -1301,18 +1530,28 @@ extern "system" fn window_proc(
                 let at = point(lparam);
                 let factor = scale(window);
                 let (x, y) = (at.x as f32 / factor, at.y as f32 / factor);
-                if with(|app| app.panel.grab(x, y)) == Some(true) {
+                let grabbed =
+                    with(|app| app.panel.scroll().is_some_and(|scroll| scroll.grab(x, y)));
+                if grabbed == Some(true) {
                     SetCapture(window);
                     redraw(window);
                 }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if is_panel && with(|app| app.panel.release()) == Some(true) {
+                let released = is_panel
+                    && with(|app| app.panel.scroll().is_some_and(|scroll| scroll.release()))
+                        == Some(true);
+                if released {
                     let _ = ReleaseCapture();
                     redraw(window);
                 } else if let Some(action) = action_at(window, point(lparam)) {
-                    with(|app| app.surface(window).focus = None);
+                    with(|app| {
+                        // 편집 화면에서는 글자를 넣던 칸이 그대로 남는다.
+                        if !is_panel || app.panel.page != Page::Form {
+                            app.surface(window).focus = None;
+                        }
+                    });
                     perform(action);
                 }
                 LRESULT(0)
@@ -1328,7 +1567,9 @@ extern "system" fn window_proc(
                 let amount = f32::from(high_word(wparam) as i16) / WHEEL_DELTA as f32 * 80.0;
                 with(|app| {
                     if is_panel {
-                        app.panel.wheel(amount);
+                        if let Some(scroll) = app.panel.scroll() {
+                            scroll.set(scroll.offset - amount);
+                        }
                     } else {
                         app.menu.wheel(amount);
                     }
@@ -1349,11 +1590,15 @@ extern "system" fn window_proc(
                 apply_theme();
                 LRESULT(0)
             }
+            WM_GETOBJECT => access::get_object(window, wparam, lparam).unwrap_or_else(default),
             WM_WAKE => {
                 let rest = with(App::receive).unwrap_or_default();
                 for event in rest {
-                    if let Event::BackupDone(result) = event {
-                        backup_done(result);
+                    match event {
+                        Event::BackupDone(result) => backup_done(result),
+                        Event::AutoRun(results) => manage::auto_run_done(results),
+                        Event::Press(action) => perform(action),
+                        _ => {}
                     }
                 }
                 redraw(window);

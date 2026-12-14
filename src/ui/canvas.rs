@@ -322,6 +322,13 @@ impl Canvas {
         self.draw_text(text, font, area, color, align, false);
     }
 
+    /// 자리 안에서 줄을 바꾸고 세로로 가운데에 놓는 작은 글.
+    pub fn note(&self, text: &str, area: Rect, color: Color) {
+        let height = self.text_height(text, area.right - area.left);
+        let top = area.top + ((area.bottom - area.top - height) / 2.0).max(0.0);
+        self.paragraph(text, Font::Note, Rect { top, ..area }, color);
+    }
+
     /// 여러 줄 글. 위에서부터 채운다.
     pub fn paragraph(&self, text: &str, font: Font, area: Rect, color: Color) {
         self.draw_text(text, font, area, color, Align::Left, true);
@@ -366,6 +373,14 @@ impl Canvas {
     }
 
     pub fn text_width(&self, text: &str, font: Font) -> f32 {
+        self.measure(text, font, 4096.0, false).width.ceil()
+    }
+
+    fn text_height(&self, text: &str, width: f32) -> f32 {
+        self.measure(text, Font::Note, width, true).height
+    }
+
+    fn measure(&self, text: &str, font: Font, width: f32, wrap: bool) -> DWRITE_TEXT_METRICS {
         let text: Vec<u16> = text.encode_utf16().collect();
         let mut metrics = DWRITE_TEXT_METRICS::default();
         // SAFETY: 출력 변수는 호출이 끝날 때까지 살아 있다.
@@ -373,14 +388,19 @@ impl Canvas {
             if let Ok(layout) = self.gfx.dwrite.CreateTextLayout(
                 &text,
                 &self.gfx.formats[font as usize],
-                4096.0,
+                width,
                 100.0,
             ) {
+                let _ = layout.SetWordWrapping(if wrap {
+                    DWRITE_WORD_WRAPPING_WRAP
+                } else {
+                    DWRITE_WORD_WRAPPING_NO_WRAP
+                });
                 let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 let _ = layout.GetMetrics(&mut metrics);
             }
         }
-        metrics.width.ceil()
+        metrics
     }
 
     pub fn image(&mut self, id: &str, pixels: &Pixels, area: Rect) {

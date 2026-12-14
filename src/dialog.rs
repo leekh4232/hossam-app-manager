@@ -14,7 +14,8 @@ use windows::{
         },
         UI::{
             Shell::{
-                CLSID_ProgressDialog, Common::COMDLG_FILTERSPEC, FileSaveDialog, IFileSaveDialog,
+                CLSID_ProgressDialog, Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM,
+                FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog,
                 IProgressDialog, IShellItem, PROGDLG_AUTOTIME, PROGDLG_NOMINIMIZE,
                 SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
             },
@@ -100,11 +101,37 @@ pub fn save_file(owner: HWND, current: &Path, zip: bool) -> Option<PathBuf> {
         }
         // 취소도 오류로 돌아온다.
         dialog.Show(Some(owner)).ok()?;
-        let path = dialog
-            .GetResult()
-            .ok()?
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .ok()?;
+        path_of(&dialog.GetResult().ok()?)
+    }
+}
+
+/// 있는 파일이나 폴더를 고른다. 취소하면 `None`.
+pub fn pick(owner: HWND, folder: bool, start: &Path) -> Option<PathBuf> {
+    // SAFETY: COM을 켠 화면 스레드에서만 부른다. 문자열은 호출이 끝날 때까지 살아 있다.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        if folder {
+            let options = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+                .ok()?;
+        }
+        if let Ok(start) = SHCreateItemFromParsingName(&HSTRING::from(start), None) {
+            let start: IShellItem = start;
+            dialog.SetFolder(&start).ok()?;
+        }
+        dialog.Show(Some(owner)).ok()?;
+        path_of(&dialog.GetResult().ok()?)
+    }
+}
+
+/// # Safety
+/// COM을 켠 스레드에서만 부른다.
+unsafe fn path_of(item: &IShellItem) -> Option<PathBuf> {
+    // SAFETY: 받은 문자열은 다 쓴 뒤에 돌려준다.
+    unsafe {
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let text = path.to_string().ok();
         CoTaskMemFree(Some(path.as_ptr().cast()));
         text.map(PathBuf::from)

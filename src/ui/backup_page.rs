@@ -15,7 +15,8 @@ use hossam_app_manager::backup::{self, Report};
 use super::{
     app::{Action, Event, Notifier},
     canvas::{Align, Font, rect},
-    surface::{Surface, glyph},
+    surface::Surface,
+    widgets::{self, Choice},
 };
 use crate::commands::{list, megabytes};
 
@@ -179,16 +180,8 @@ impl BackupPage {
             ),
             State::Done(Err(_)) => ("백업하지 못했습니다", "이전 백업 파일은 그대로 있습니다."),
         };
+        widgets::heading(ui, heading, note, width);
         let line = |y: f32, height: f32| rect(16.0, y, width - 32.0, height);
-        ui.canvas.text(
-            heading,
-            Font::Title,
-            line(48.0, 32.0),
-            theme.ink,
-            Align::Left,
-        );
-        ui.canvas
-            .text(note, Font::Body, line(82.0, 20.0), theme.sub, Align::Left);
 
         let top = 118.0;
         match &self.state {
@@ -209,8 +202,6 @@ impl BackupPage {
             }
         }
 
-        let bar = height - 57.0;
-        ui.line(0.0, bar, width);
         // 오른쪽 단추부터 적는다.
         let buttons: &[(&str, bool, Action)] = match &self.state {
             State::Form => &[
@@ -224,27 +215,17 @@ impl BackupPage {
             ],
             State::Done(Err(_)) => &[("다시 설정", true, Action::ShowBackup)],
         };
-        let mut right = width - 16.0;
-        for (text, primary, action) in buttons {
-            let size = ui.button_width(text);
-            let area = rect(right - size, bar + 13.0, size, 32.0);
-            ui.button(area, text, *primary, action.clone());
-            right -= size + 8.0;
-        }
-        if matches!(self.state, State::Form) {
-            let note = match self.size {
-                Some(size) => format!("원본 약 {}", short_size(size)),
-                None => "원본 크기를 재는 중".into(),
-            };
-            let area = rect(16.0, bar + 13.0, right - 16.0, 32.0);
-            ui.canvas
-                .text(&note, Font::Note, area, theme.sub, Align::Left);
-        }
+        let note = match (&self.state, self.size) {
+            (State::Form, Some(size)) => format!("원본 약 {}", short_size(size)),
+            (State::Form, None) => "원본 크기를 재는 중".into(),
+            _ => String::new(),
+        };
+        widgets::footer(ui, width, height, (&note, theme.sub), buttons);
     }
 
     fn draw_form(&self, ui: &mut Surface, width: f32, top: f32) {
         let theme = ui.theme;
-        label(ui, "저장할 곳", top, width);
+        widgets::label(ui, "저장할 곳", top, width);
         let size = ui.button_width("바꾸기");
         let path = rect(12.0, top + 26.0, width - 32.0 - size, 32.0);
         ui.canvas.fill(path, 4.0, theme.card);
@@ -261,24 +242,24 @@ impl BackupPage {
         ui.button(area, "바꾸기", false, Action::PickOutput);
 
         let mut y = top + 74.0;
-        label(ui, "파일 형식", y, width);
-        let formats = [
+        widgets::label(ui, "파일 형식", y, width);
+        let formats = vec![
             Choice {
                 title: "실행하면 풀리는 exe",
                 detail: "다른 PC에서 더블 클릭만 하면 됩니다",
                 on: !self.zip,
-                danger: false,
+                warn: false,
                 action: Action::Format(false),
             },
             Choice {
                 title: "ZIP 파일",
                 detail: "결과가 2GB를 넘을 때 고르세요",
                 on: self.zip,
-                danger: false,
+                warn: false,
                 action: Action::Format(true),
             },
         ];
-        y = draw_choices(ui, width, y + 26.0, true, formats.into());
+        y = widgets::choices(ui, width, y + 26.0, true, formats);
 
         let mut extras = Vec::new();
         if self.has_vscode {
@@ -286,7 +267,7 @@ impl BackupPage {
                 title: "VS Code 설정과 확장",
                 detail: "기본으로는 빼서 용량을 줄입니다",
                 on: self.vscode,
-                danger: false,
+                warn: false,
                 action: Action::ToggleVscode,
             });
         }
@@ -295,13 +276,13 @@ impl BackupPage {
                 title: "SSH 개인 키 (.ssh)",
                 detail: "넣으면 이 파일을 남에게 주면 안 됩니다",
                 on: self.ssh,
-                danger: true,
+                warn: true,
                 action: Action::ToggleSsh,
             });
         }
         if !extras.is_empty() {
-            label(ui, "추가로 넣을 것", y + 16.0, width);
-            draw_choices(ui, width, y + 42.0, false, extras);
+            widgets::label(ui, "추가로 넣을 것", y + 16.0, width);
+            widgets::choices(ui, width, y + 42.0, false, extras);
         }
     }
 
@@ -359,58 +340,6 @@ impl BackupPage {
             None => self.output.display().to_string(),
         }
     }
-}
-
-fn label(ui: &Surface, text: &str, y: f32, width: f32) {
-    let area = rect(16.0, y, width - 32.0, 20.0);
-    ui.canvas
-        .text(text, Font::Label, area, ui.theme.sub, Align::Left);
-}
-
-struct Choice {
-    title: &'static str,
-    detail: &'static str,
-    on: bool,
-    danger: bool,
-    action: Action,
-}
-
-/// 선택지를 카드 하나에 쌓고 카드 아래쪽 위치를 돌려준다.
-fn draw_choices(ui: &mut Surface, width: f32, top: f32, radio: bool, choices: Vec<Choice>) -> f32 {
-    const ROW: f32 = 64.0;
-    let theme = ui.theme;
-    let bottom = top + ROW * choices.len() as f32;
-    let card = rect(12.0, top, width - 24.0, bottom - top);
-    ui.canvas.fill(card, 8.0, theme.card);
-    for (index, choice) in choices.into_iter().enumerate() {
-        let y = top + ROW * index as f32;
-        let area = rect(12.0, y, width - 24.0, ROW);
-        ui.hot(area, 8.0, choice.action, false);
-        if index > 0 {
-            ui.line(13.0, y, width - 26.0);
-        }
-        let mark = rect(26.0, y + 13.0, 18.0, 18.0);
-        let radius = if radio { 9.0 } else { 4.0 };
-        if !choice.on {
-            ui.canvas.border(mark, radius, 1.0, theme.sub);
-        } else {
-            ui.canvas.fill(mark, radius, theme.accent);
-            if radio {
-                ui.canvas
-                    .fill(rect(31.0, y + 18.0, 8.0, 8.0), 4.0, theme.on_accent);
-            } else {
-                ui.glyph(glyph::CHECK, Font::IconSmall, mark, theme.on_accent);
-            }
-        }
-        let text = |dy: f32| rect(56.0, y + dy, width - 80.0, 20.0);
-        ui.canvas
-            .text(choice.title, Font::Body, text(12.0), theme.ink, Align::Left);
-        let color = if choice.danger { theme.warn } else { theme.sub };
-        ui.canvas
-            .text(choice.detail, Font::Note, text(32.0), color, Align::Left);
-    }
-    ui.canvas.border(card, 8.0, 1.0, theme.line);
-    bottom
 }
 
 fn short_size(bytes: u64) -> String {

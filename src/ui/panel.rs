@@ -9,8 +9,12 @@ use super::{
     app::{Action, EXE_ICON, Shared},
     backup_page::BackupPage,
     canvas::{Align, Font, Gfx, Rect, rect},
+    form_page::FormPage,
+    import_page::ImportPage,
+    settings_page::SettingsPage,
     surface::{Surface, glyph},
     theme::Theme,
+    widgets::{self, Scroll},
 };
 
 pub const TITLE_HEIGHT: f32 = 40.0;
@@ -21,21 +25,25 @@ pub const TITLE_BUTTONS: f32 = 92.0;
 pub enum Page {
     Main,
     Backup,
+    Form,
+    Settings,
+    Import,
 }
 
 pub struct Panel {
     pub ui: Surface,
     pub page: Page,
     pub backup: BackupPage,
-    tab: Kind,
+    /// 추가나 편집 화면을 연 적이 있을 때만 있다.
+    pub form: Option<FormPage>,
+    pub settings: SettingsPage,
+    pub import: ImportPage,
+    pub tab: Kind,
     query: String,
-    scroll: f32,
-    /// 마지막으로 그린 목록의 자리와 전체 높이.
-    list: Rect,
-    content: f32,
+    scroll: Scroll,
     rows: Vec<Row>,
-    /// 스크롤 막대를 끄는 중이면 잡은 위치.
-    grab: Option<f32>,
+    /// 다음에 그릴 때 이 항목을 고르고 보이게 한다.
+    reveal: Option<String>,
 }
 
 struct Row {
@@ -58,18 +66,25 @@ fn open(entry: &Entry, tile: bool) -> Action {
 }
 
 impl Panel {
-    pub fn new(gfx: Rc<Gfx>, hwnd: HWND, theme: Theme, backup: BackupPage) -> Self {
+    pub fn new(
+        gfx: Rc<Gfx>,
+        hwnd: HWND,
+        theme: Theme,
+        backup: BackupPage,
+        settings: SettingsPage,
+    ) -> Self {
         Self {
             ui: Surface::new(gfx, hwnd, theme),
             page: Page::Main,
             backup,
+            form: None,
+            settings,
+            import: ImportPage::default(),
             tab: Kind::App,
             query: String::new(),
-            scroll: 0.0,
-            list: Rect::default(),
-            content: 0.0,
+            scroll: Scroll::default(),
             rows: Vec::new(),
-            grab: None,
+            reveal: None,
         }
     }
 
@@ -80,18 +95,49 @@ impl Panel {
     pub fn set_query(&mut self, query: String) {
         self.query = query;
         self.ui.focus = None;
-        self.scroll = 0.0;
+        self.scroll.offset = 0.0;
+    }
+
+    pub fn open(&mut self, page: Page) {
+        self.page = page;
+        self.ui.focus = None;
+    }
+
+    /// 목록으로 돌아가 이 항목을 골라 둔다.
+    pub fn reveal(&mut self, kind: Kind, id: String) {
+        self.open(Page::Main);
+        self.tab = kind;
+        self.reveal = Some(id);
     }
 
     pub fn set_tab(&mut self, tab: Kind) {
         self.tab = tab;
-        self.scroll = 0.0;
+        self.scroll.offset = 0.0;
     }
 
-    /// 검색 입력 칸의 자리. 다른 화면에서는 숨긴다.
-    pub fn edit_area(&self) -> Option<Rect> {
+    /// 지금 화면에 보일 입력 칸의 번호와 자리.
+    pub fn edits(&self) -> Vec<(usize, Rect)> {
         let (width, _) = self.ui.canvas.size();
-        (self.page == Page::Main).then(|| rect(50.0, 54.0, width - 74.0, 20.0))
+        match (self.page, &self.form) {
+            (Page::Main, _) => vec![(0, rect(50.0, 54.0, width - 74.0, 20.0))],
+            (Page::Form, Some(form)) => {
+                let mut edits = form.edits(&self.ui, width);
+                for (_, area) in &mut edits {
+                    let width = area.right - area.left;
+                    *area = rect(area.left + 9.0, area.top + 7.0, width - 18.0, 20.0);
+                }
+                edits
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// 비어 있는 입력 칸의 안내 글.
+    pub fn cue(&self, index: usize) -> &'static str {
+        match &self.form {
+            Some(form) if index > 0 => form.cue(index),
+            _ => "앱, 폴더, 사이트 검색",
+        }
     }
 
     /// 다시 그려야 하면 `true`.
@@ -106,8 +152,25 @@ impl Panel {
         match self.page {
             Page::Main => self.draw_main(shared, width, height),
             Page::Backup => self.backup.draw(&mut self.ui, width, height),
+            Page::Form => {
+                if let Some(form) = &self.form {
+                    form.draw(&mut self.ui, shared, width, height);
+                }
+            }
+            Page::Settings => self.settings.draw(&mut self.ui, shared, width, height),
+            Page::Import => self.import.draw(&mut self.ui, width, height),
         }
         self.ui.canvas.end()
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.page {
+            Page::Main => "Hossam App Manager",
+            Page::Backup => "폴더 백업",
+            Page::Form => self.form.as_ref().map_or("", FormPage::title),
+            Page::Settings => "설정",
+            Page::Import => "가져오기",
+        }
     }
 
     fn draw_title(&mut self, shared: &Shared, width: f32) {
@@ -120,11 +183,11 @@ impl Panel {
                 }
                 ("Hossam App Manager", 38.0)
             }
-            Page::Backup => {
+            _ => {
                 let area = rect(4.0, 4.0, 40.0, 32.0);
                 self.ui.hot(area, 4.0, Action::Back, false);
                 self.ui.glyph(glyph::BACK, Font::IconSmall, area, ink);
-                ("폴더 백업", 52.0)
+                (self.title(), 52.0)
             }
         };
         let area = rect(left, 0.0, width - left - TITLE_BUTTONS, TITLE_HEIGHT);
@@ -169,42 +232,67 @@ impl Panel {
         if heading.is_empty() {
             y += 4.0;
         } else {
-            self.heading(&heading, y + 14.0, width);
+            widgets::label(&self.ui, &heading, y + 14.0, width);
             y += 38.0;
         }
 
         let bar = height - 49.0;
-        self.list = rect(8.0, y, width - 16.0, (bar - y).max(0.0));
-        self.set_scroll(self.scroll);
+        let list = rect(8.0, y, width - 16.0, (bar - y).max(0.0));
+        let content = self.rows.last().map_or(0.0, |row| row.y + row.height + 8.0);
+        self.scroll.place(list, content);
+        self.reveal_row();
         self.draw_rows(shared, width);
         self.draw_bar(bar, width);
+    }
+
+    fn reveal_row(&mut self) {
+        let Some(id) = self.reveal.take() else {
+            return;
+        };
+        for row in &self.rows {
+            if let RowKind::Entry(entry) = &row.kind
+                && entry.id == id
+            {
+                self.scroll.reveal(row.y, row.height);
+                self.ui.focus = Some(open(entry, false));
+            }
+        }
     }
 
     fn draw_bar(&mut self, y: f32, width: f32) {
         let ink = self.ui.theme.ink;
         self.ui.line(0.0, y, width);
-        let area = rect(8.0, y + 5.0, width - 16.0, 40.0);
-        self.ui.hot(area, 4.0, Action::ShowBackup, false);
-        let text = if self.backup.running() {
-            "백업하는 중"
-        } else {
-            "폴더 백업"
+        let add = match self.tab {
+            Kind::App => "앱 추가",
+            Kind::Folder => "폴더 추가",
+            Kind::Site => "사이트 추가",
         };
-        let size = self.ui.canvas.text_width(text, Font::Body) + 2.0;
-        let left = (width - size - 26.0) / 2.0;
-        let icon = rect(left, y + 5.0, 18.0, 40.0);
-        self.ui.glyph(glyph::PACKAGE, Font::Icon, icon, ink);
-        let area = rect(left + 26.0, y + 5.0, size, 40.0);
-        self.ui
-            .canvas
-            .text(text, Font::Body, area, ink, Align::Left);
-    }
-
-    fn heading(&self, text: &str, y: f32, width: f32) {
-        let area = rect(16.0, y, width - 32.0, 20.0);
-        self.ui
-            .canvas
-            .text(text, Font::Label, area, self.ui.theme.sub, Align::Left);
+        let middle = if self.tab == Kind::Site {
+            (glyph::IMPORT, "가져오기", Action::ShowImport)
+        } else if self.backup.running() {
+            (glyph::PACKAGE, "백업하는 중", Action::ShowBackup)
+        } else {
+            (glyph::PACKAGE, "폴더 백업", Action::ShowBackup)
+        };
+        let cells = [
+            (glyph::ADD, add, Action::Add(self.tab)),
+            middle,
+            (glyph::GEAR, "설정", Action::ShowSettings),
+        ];
+        let each = (width - 24.0) / 3.0;
+        for (index, (icon, text, action)) in cells.into_iter().enumerate() {
+            let x = 8.0 + (each + 4.0) * index as f32;
+            self.ui
+                .hot(rect(x, y + 5.0, each, 40.0), 4.0, action, false);
+            let size = self.ui.canvas.text_width(text, Font::Body) + 2.0;
+            let left = x + (each - size - 24.0) / 2.0;
+            let area = rect(left, y + 5.0, 18.0, 40.0);
+            self.ui.glyph(icon, Font::Icon, area, ink);
+            let area = rect(left + 24.0, y + 5.0, size, 40.0);
+            self.ui
+                .canvas
+                .text(text, Font::Body, area, ink, Align::Left);
+        }
     }
 
     fn draw_tabs(&mut self, shared: &Shared, width: f32, y: f32) {
@@ -250,7 +338,7 @@ impl Panel {
         if top.is_empty() {
             return y;
         }
-        self.heading("자주 쓰는 앱", y + 16.0, width);
+        widgets::label(&self.ui, "자주 쓰는 앱", y + 16.0, width);
         let y = y + 40.0;
         let each = (width - 36.0) / 5.0;
         for (index, entry) in top.into_iter().enumerate() {
@@ -308,13 +396,12 @@ impl Panel {
         if matches!(rows.last(), Some(row) if matches!(row.kind, RowKind::Line)) {
             rows.pop();
         }
-        self.content = rows.last().map_or(0.0, |row| row.y + row.height + 8.0);
         self.rows = rows;
     }
 
     fn draw_rows(&mut self, shared: &Shared, width: f32) {
         let theme = self.ui.theme;
-        let list = self.list;
+        let list = self.scroll.area;
         if self.rows.is_empty() {
             let text = match (self.idle(), self.tab) {
                 (false, _) => "찾는 항목이 없습니다.",
@@ -331,12 +418,12 @@ impl Panel {
         self.ui.clip(Some(list));
         let rows = std::mem::take(&mut self.rows);
         for (index, row) in rows.iter().enumerate() {
-            let y = list.top + row.y - self.scroll;
+            let y = list.top + row.y - self.scroll.offset;
             if y >= list.bottom || y + row.height <= list.top {
                 continue;
             }
             match &row.kind {
-                RowKind::Heading(text) => self.heading(text, y + 12.0, width),
+                RowKind::Heading(text) => widgets::label(&self.ui, text, y + 12.0, width),
                 RowKind::Line => self.ui.line(16.0, y + 6.0, width - 32.0),
                 RowKind::Entry(entry) => {
                     let area = rect(8.0, y, width - 16.0, row.height);
@@ -348,12 +435,7 @@ impl Panel {
         self.rows = rows;
         self.ui.clip(None);
 
-        if let Some(thumb) = self.thumb() {
-            let mut color = theme.sub;
-            color.a = if self.grab.is_some() { 0.8 } else { 0.4 };
-            let area = rect(width - 7.0, thumb.top, 4.0, thumb.bottom - thumb.top);
-            self.ui.canvas.fill(area, 2.0, color);
-        }
+        self.scroll.draw(&self.ui, width);
     }
 
     /// `first`는 검색 결과의 첫 줄. 바로 Enter를 누르면 실행되는 항목이다.
@@ -368,7 +450,7 @@ impl Panel {
         self.ui.entry_icon(shared, entry, 16.0, top, 24.0);
 
         let (note, color) = if shared.missing.contains(&entry.id) {
-            ("대상 없음", theme.warn)
+            ("경로 고치기", theme.warn)
         } else if first && entry.kind == Kind::App {
             ("Enter로 실행", theme.sub)
         } else if first {
@@ -401,55 +483,21 @@ impl Panel {
             .text(&detail, Font::Small, area, theme.sub, Align::Left);
     }
 
-    fn view(&self) -> f32 {
-        self.list.bottom - self.list.top
-    }
-
-    fn set_scroll(&mut self, value: f32) {
-        self.scroll = value.clamp(0.0, (self.content - self.view()).max(0.0));
-    }
-
-    pub fn wheel(&mut self, amount: f32) {
-        self.set_scroll(self.scroll - amount);
-    }
-
-    fn thumb(&self) -> Option<Rect> {
-        let view = self.view();
-        if self.page != Page::Main || self.content <= view || view <= 0.0 {
-            return None;
+    /// 지금 화면에서 스크롤되는 목록.
+    pub fn scroll(&mut self) -> Option<&mut Scroll> {
+        match self.page {
+            Page::Main => Some(&mut self.scroll),
+            Page::Import => Some(&mut self.import.scroll),
+            _ => None,
         }
-        let size = (view * view / self.content).max(32.0);
-        let y = (view - size) * self.scroll / (self.content - view);
-        Some(rect(self.list.right, self.list.top + y, 8.0, size))
-    }
-
-    /// 스크롤 막대를 잡았으면 `true`.
-    pub fn grab(&mut self, x: f32, y: f32) -> bool {
-        self.grab = self
-            .thumb()
-            .filter(|thumb| x >= thumb.left && y >= thumb.top && y < thumb.bottom)
-            .map(|thumb| y - thumb.top);
-        self.grab.is_some()
-    }
-
-    pub fn drag(&mut self, y: f32) -> bool {
-        let (Some(offset), Some(thumb)) = (self.grab, self.thumb()) else {
-            return false;
-        };
-        let track = self.view() - (thumb.bottom - thumb.top);
-        if track > 0.0 {
-            let ratio = (y - offset - self.list.top) / track;
-            self.set_scroll(ratio * (self.content - self.view()));
-        }
-        true
-    }
-
-    pub fn release(&mut self) -> bool {
-        self.grab.take().is_some()
     }
 
     /// 화살표 키로 목록을 오르내린다. 고른 줄이 보이게 스크롤한다.
     pub fn step(&mut self, delta: isize) {
+        if self.page == Page::Import {
+            self.ui.focus = self.import.step(&self.ui.focus, delta);
+            return;
+        }
         if self.page != Page::Main {
             return;
         }
@@ -476,17 +524,18 @@ impl Panel {
         let (y, height, action) = &items[next];
         if next == 0 {
             // 첫 줄 위의 제목까지 보여 준다.
-            self.set_scroll(0.0);
-        } else if *y < self.scroll {
-            self.set_scroll(*y);
-        } else if y + height > self.scroll + self.view() {
-            self.set_scroll(y + height - self.view());
+            self.scroll.set(0.0);
+        } else {
+            self.scroll.reveal(*y, *height);
         }
         self.ui.focus = Some(action.clone());
     }
 
     /// Enter를 눌렀을 때 할 일.
     pub fn enter(&self) -> Option<Action> {
+        if self.page == Page::Form && matches!(self.ui.focus, None | Some(Action::Field(_))) {
+            return Some(Action::Save);
+        }
         if self.ui.focus.is_some() || self.idle() || self.page != Page::Main {
             return self.ui.focus.clone();
         }

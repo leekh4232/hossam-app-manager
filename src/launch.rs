@@ -1,6 +1,6 @@
 //! 등록된 항목 실행. 등록되지 않은 경로는 이 모듈로 실행할 수 없다.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use windows::{
@@ -12,16 +12,17 @@ use windows::{
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
-    core::{HSTRING, PCWSTR},
+    core::{HSTRING, PCWSTR, w},
 };
 
 use crate::{
-    model::{self, Config},
+    model::{self, Browser, Config, OpenWith},
     paths,
 };
 
 /// `id`가 가리키는 앱, 폴더, 사이트를 연다. 사용자가 관리자 권한 창에서 취소하면 `false`.
-pub fn open(base: &Path, config: &Config, id: &str) -> Result<bool> {
+/// `admin`은 앱에만 적용한다.
+pub fn open(base: &Path, config: &Config, id: &str, admin: bool) -> Result<bool> {
     if let Some(app) = model::apps(&config.items).into_iter().find(|x| x.id == id) {
         let target = paths::resolve(base, &app.path);
         check_exists(&target)?;
@@ -30,7 +31,8 @@ pub fn open(base: &Path, config: &Config, id: &str) -> Result<bool> {
             "" => target.parent().unwrap_or(base).to_path_buf(),
             dir => paths::resolve(base, dir),
         };
-        return execute(
+        return execute_as(
+            admin,
             &target.to_string_lossy(),
             &paths::expand_env(&app.args),
             &dir,
@@ -42,10 +44,24 @@ pub fn open(base: &Path, config: &Config, id: &str) -> Result<bool> {
         if !target.is_dir() {
             bail!("폴더가 아닙니다.\n{}", target.display());
         }
-        return execute(&target.to_string_lossy(), "", &target);
+        return match folder.open_with {
+            OpenWith::Explorer => execute(&target.to_string_lossy(), "", &target),
+            OpenWith::VsCode => {
+                let code = find_vscode(base, config).context("VS Code를 찾지 못했습니다.")?;
+                execute(&code.to_string_lossy(), &quote(&target), &target)
+            }
+            // 경로를 인자로 넘기면 ';'이 든 이름에서 잘못 나뉜다. 작업 폴더로 넘긴다.
+            OpenWith::Terminal => execute("wt.exe", "-d .", &target)
+                .or_else(|_| execute("powershell.exe", "-NoExit", &target)),
+        };
     }
     if let Some(site) = config.sites.iter().find(|x| x.id == id) {
-        return execute(web_address(&site.url)?, "", base);
+        let url = web_address(&site.url)?;
+        return match site.browser {
+            Browser::Default => execute(&url, "", base),
+            Browser::Chrome => execute("chrome.exe", &format!("\"{url}\""), base),
+            Browser::Edge => execute("msedge.exe", &format!("\"{url}\""), base),
+        };
     }
     bail!("등록되지 않은 항목입니다: {id}")
 }
@@ -57,11 +73,14 @@ pub fn open_folder(path: &Path) -> Result<bool> {
 }
 
 /// 사이트 자리에 프로그램 경로나 `file:`, `javascript:` 주소를 넣어 실행하지 못하게 막는다.
-fn web_address(url: &str) -> Result<&str> {
+/// 브라우저에 인자로 넘길 때 다른 옵션이 끼어들지 못하게 따옴표와 빈칸도 바꾼다.
+pub fn web_address(url: &str) -> Result<String> {
     let url = url.trim();
     let scheme = url.split_once("://").map(|x| x.0.to_ascii_lowercase());
     match scheme.as_deref() {
-        Some("http" | "https") => Ok(url),
+        Some("http" | "https") if !url.contains(char::is_control) => {
+            Ok(url.replace('"', "%22").replace(char::is_whitespace, "%20"))
+        }
         _ => bail!("http나 https로 시작하는 주소만 열 수 있습니다.\n{url}"),
     }
 }
@@ -73,12 +92,43 @@ fn check_exists(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 끝의 `\`가 닫는 따옴표를 글자로 바꾸지 않게 한 번 더 적는다(`D:\`).
+fn quote(path: &Path) -> String {
+    let text = path.display().to_string();
+    let end = if text.ends_with('\\') { "\\" } else { "" };
+    format!("\"{text}{end}\"")
+}
+
+/// 등록된 앱, 이 폴더의 휴대용 설치, PC에 설치된 순서로 찾는다.
+fn find_vscode(base: &Path, config: &Config) -> Option<PathBuf> {
+    let registered = model::apps(&config.items)
+        .into_iter()
+        .map(|app| paths::resolve(base, &app.path))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Code.exe"))
+        });
+    let known = [
+        r"VSCode\Code.exe",
+        r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe",
+        r"%ProgramFiles%\Microsoft VS Code\Code.exe",
+    ];
+    registered
+        .chain(known.map(|path| paths::resolve(base, path)))
+        .find(|path| path.is_file())
+}
+
 fn execute(file: &str, args: &str, dir: &Path) -> Result<bool> {
+    execute_as(false, file, args, dir)
+}
+
+fn execute_as(admin: bool, file: &str, args: &str, dir: &Path) -> Result<bool> {
     let (file, args, dir) = (HSTRING::from(file), HSTRING::from(args), HSTRING::from(dir));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // 오류는 이 앱이 한 번만 알린다. NOASYNC가 없으면 호출한 스레드가 곧 끝날 때 실행이 취소된다.
         fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpVerb: if admin { w!("runas") } else { PCWSTR::null() },
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(args.as_ptr()),
         lpDirectory: PCWSTR(dir.as_ptr()),
@@ -125,6 +175,15 @@ mod tests {
     }
 
     #[test]
+    fn 인자에_다른_옵션이_끼어들지_못한다() {
+        let url = web_address(r#"https://a.com/" --load-extension=C:\x"#).unwrap();
+        assert_eq!(url, r"https://a.com/%22%20--load-extension=C:\x");
+        assert!(web_address("https://a.com/\0x").is_err());
+        assert_eq!(quote(Path::new(r"D:\")), r#""D:\\""#);
+        assert_eq!(quote(Path::new(r"D:\내 자료")), r#""D:\내 자료""#);
+    }
+
+    #[test]
     fn 등록되지_않았거나_없는_대상은_실행하지_않는다() {
         let dir = tempfile::tempdir().unwrap();
         let config: Config = serde_json::from_str(
@@ -133,7 +192,7 @@ mod tests {
         )
         .unwrap();
         for id in ["a", "s", "gone.exe"] {
-            assert!(open(dir.path(), &config, id).is_err(), "{id}");
+            assert!(open(dir.path(), &config, id, false).is_err(), "{id}");
         }
     }
 }

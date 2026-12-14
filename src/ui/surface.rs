@@ -27,6 +27,15 @@ pub mod glyph {
     pub const WINDOW: &str = "\u{e737}";
     pub const PACKAGE: &str = "\u{e7b8}";
     pub const CHECK: &str = "\u{e73e}";
+    pub const ADD: &str = "\u{e710}";
+    pub const REMOVE: &str = "\u{e738}";
+    pub const GEAR: &str = "\u{e713}";
+    pub const IMPORT: &str = "\u{e8b5}";
+    pub const EDIT: &str = "\u{e70f}";
+    pub const DELETE: &str = "\u{e74d}";
+    pub const UP: &str = "\u{e74a}";
+    pub const DOWN: &str = "\u{e74b}";
+    pub const SHIELD: &str = "\u{ea18}";
 }
 
 pub struct Hit {

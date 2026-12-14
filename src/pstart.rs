@@ -157,7 +157,7 @@ impl Importer<'_> {
             id: app.id,
             name: app.name,
             path: app.path,
-            group: String::new(),
+            ..Folder::default()
         });
     }
 
