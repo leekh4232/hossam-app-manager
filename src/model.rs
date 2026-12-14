@@ -42,6 +42,16 @@ pub struct Settings {
     pub show_panel_on_startup: bool,
     pub panel_hotkey: Option<String>,
     pub menu_hotkey: Option<String>,
+    pub update_check: UpdateCheck,
+}
+
+/// 새 버전을 언제 확인하는가.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateCheck {
+    #[default]
+    Daily,
+    Manual,
 }
 
 impl Default for Settings {
@@ -50,6 +60,7 @@ impl Default for Settings {
             show_panel_on_startup: true,
             panel_hotkey: Some("Win+Alt+P".into()),
             menu_hotkey: Some("Win+Alt+M".into()),
+            update_check: UpdateCheck::default(),
         }
     }
 }
@@ -85,6 +96,45 @@ pub struct App {
     pub hide_from_tray: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hotkey: String,
+    /// 비어 있으면 파일 이름으로 알려진 출처를 찾는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<Box<Update>>,
+    /// 새 버전이 나오면 묻지 않고 설치한다.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_update: bool,
+}
+
+/// 새 버전을 받을 곳.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Update {
+    pub source: Source,
+    /// GitHub의 `소유자/저장소`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    /// 받을 파일의 이름. `*`를 쓸 수 있고, 비어 있으면 이 PC에 맞는 파일을 찾는다.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asset: String,
+    /// 등록한 exe와 업데이트할 파일이 다를 때, 같은 폴더에 있는 그 파일의 이름.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    /// 덮어쓰지 않을 파일이나 폴더. `*`를 쓸 수 있다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<String>,
+    /// exe에 버전이 없는 앱이 `version: 1.2.3`을 적어 두는 파일.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version_file: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    #[default]
+    Github,
+    VsCode,
+    Sysinternals,
+    /// 확인하지 않는다.
+    None,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -118,6 +168,8 @@ pub enum OpenWith {
     Explorer,
     VsCode,
     Terminal,
+    /// 폴더 안의 git 저장소를 이 프로그램의 표로 보여 준다.
+    Repos,
 }
 
 impl OpenWith {
@@ -167,6 +219,26 @@ pub struct State {
     /// 주 창의 마지막 위치와 크기(왼쪽, 위, 너비, 높이). 화면 픽셀 단위.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<[i32; 4]>,
+    /// 마지막으로 새 버전을 확인한 시각(1970년부터의 초).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<u64>,
+    /// 찾아 둔 새 버전.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub found: BTreeMap<String, Release>,
+}
+
+/// 내려받을 수 있는 버전 하나.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Release {
+    pub version: String,
+    pub url: String,
+    /// 받을 파일의 이름.
+    pub file: String,
+    pub size: u64,
+    /// 게시된 해시. 없으면 받은 뒤 디지털 서명으로 확인한다.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
 }
 
 impl State {
@@ -184,6 +256,8 @@ impl Default for State {
             version: FORMAT_VERSION,
             apps: BTreeMap::new(),
             window: None,
+            checked: None,
+            found: BTreeMap::new(),
         }
     }
 }
@@ -195,6 +269,19 @@ pub struct AppState {
     /// 현지 시각, `2026-12-11T11:01:17` 형식.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<Installed>,
+    /// 되돌린 버전. 다시 자동으로 설치하지 않는다.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub skipped: String,
+}
+
+/// 이 프로그램이 설치한 버전. exe가 그때 그대로일 때만 믿는다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Installed {
+    pub version: String,
+    pub sha256: String,
 }
 
 fn is_false(value: &bool) -> bool {

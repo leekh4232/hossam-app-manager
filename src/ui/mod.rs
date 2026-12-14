@@ -8,9 +8,11 @@ mod icons;
 mod import_page;
 mod menu;
 mod panel;
+mod repos_page;
 mod settings_page;
 mod surface;
 mod theme;
+mod updates_page;
 mod widgets;
 
-pub use app::{SingleInstance, run};
+pub use app::{SingleInstance, Start, run};

@@ -6,6 +6,7 @@
 
 mod access;
 mod manage;
+mod updates;
 
 use std::{
     cell::RefCell,
@@ -21,11 +22,13 @@ use hossam_app_manager::{
     backup::Report,
     catalog::{self, Entry, Kind},
     edit::Draft,
+    exe,
     hotkey::Command,
     launch,
-    model::{Browser, Config, OpenWith, State},
-    paths,
+    model::{Browser, Config, Installed, OpenWith, State},
+    paths, selfupdate,
     store::Store,
+    update::Checked,
 };
 use windows::{
     Win32::{
@@ -65,8 +68,8 @@ use windows::{
             Shell::{
                 DefSubclassProc, DragAcceptFiles, HDROP, NIF_ICON, NIF_INFO, NIF_MESSAGE,
                 NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-                NIM_SETVERSION, NIN_SELECT, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
-                NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW,
+                NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFY_ICON_MESSAGE,
+                NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
@@ -80,16 +83,18 @@ use super::{
     icons::{self, Pixels},
     menu::{Content, Menu},
     panel::{Page, Panel, TITLE_BUTTONS, TITLE_HEIGHT},
+    repos_page::News,
     settings_page::SettingsPage,
     surface::Surface,
     theme::Theme,
+    updates_page::{Outcome, UpdatesPage},
 };
 use crate::dialog;
 
 /// build.rs가 exe에 넣은 아이콘의 번호. Windows는 작은 번호를 이름 대신 받는다.
 const ICON_ID: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
 /// 이 프로그램 자신의 아이콘을 담는 이름. 항목의 id에는 '*'가 들어갈 수 없다.
-pub const EXE_ICON: &str = "*";
+pub const EXE_ICON: &str = selfupdate::ID;
 
 const PANEL_CLASS: PCWSTR = w!("HossamAppManager.Panel");
 const MENU_CLASS: PCWSTR = w!("HossamAppManager.Menu");
@@ -102,9 +107,9 @@ const PANEL_STYLE: WINDOW_STYLE = WINDOW_STYLE(
         | WS_CLIPCHILDREN.0,
 );
 const PANEL_SIZE: (f32, f32) = (420.0, 700.0);
-const PANEL_MIN: (f32, f32) = (380.0, 572.0);
-/// 검색 칸 하나와 편집 화면의 칸 네 개.
-const EDITS: usize = 5;
+const PANEL_MIN: (f32, f32) = (380.0, 592.0);
+/// 검색 칸 하나와 편집 화면의 칸 다섯 개.
+const EDITS: usize = 6;
 
 /// 키보드로 트레이 아이콘을 골랐을 때의 알림(shellapi.h).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -165,6 +170,23 @@ pub enum Action {
     ToggleLogin,
     ToggleShowPanel,
     OpenData,
+    ToggleDaily,
+    ToggleAutoUpdate,
+    ShowUpdates,
+    CheckUpdates,
+    PickUpdate(String),
+    StartUpdate,
+    StopUpdate,
+    CloseAndUpdate(String),
+    Revert(String),
+    /// 앱의 공식 페이지.
+    OpenPage(String),
+    ShowRepos(String),
+    Fetch,
+    /// 저장소 표의 줄.
+    Repo(usize),
+    OpenRepo(usize, OpenWith),
+    OpenRepoPage(usize),
 }
 
 /// 단축키를 정할 수 있는 자리.
@@ -187,6 +209,15 @@ pub enum Event {
     BackupDone(Result<Report, String>),
     /// 함께 실행한 앱의 id와 성공 여부.
     AutoRun(Vec<(String, bool)>),
+    Checked(String, Result<Checked, String>),
+    CheckDone,
+    /// 앱의 id와 받은 크기, 전체 크기.
+    Installing(String, u64, u64),
+    Installed(String, Outcome),
+    Reverted(String, Result<(PathBuf, Option<Installed>), String>),
+    /// 다시 시작해서 바꿀 이 프로그램의 새 버전.
+    InstallDone(Option<String>),
+    Repos(usize, News),
     /// 화면 읽기 프로그램에서 누른 동작.
     Press(Action),
 }
@@ -240,6 +271,10 @@ struct App {
     icon: HICON,
     /// 등록한 단축키가 할 일.
     hotkeys: Vec<Command>,
+    /// 마지막 트레이 알림을 누르면 할 일.
+    clicked: Option<Action>,
+    /// 화면을 닫은 뒤에 바꿀 이 프로그램의 새 버전.
+    next: Option<String>,
 }
 
 thread_local! {
@@ -280,11 +315,30 @@ impl Drop for SingleInstance {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Start {
+    Normal,
+    /// 창을 열지 않고 트레이에서 시작한다.
+    Tray,
+    /// 자체 업데이트로 막 바뀌었다.
+    Updated,
+}
+
 /// 종료할 때까지 돌아오지 않는다. `auto_run`이면 함께 실행하기로 한 앱도 켠다.
-pub fn run(store: Store, exe: PathBuf, show: bool, auto_run: bool) -> Result<()> {
+/// 이 프로그램을 바꿀 새 버전을 받아 두고 끝났으면 그 버전을 돌려준다.
+pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<Option<String>> {
     let config = store.load_config()?.unwrap_or_default();
-    let state = store.load_state()?;
-    let show = show && config.settings.show_panel_on_startup;
+    let mut state = store.load_state()?;
+    // 자체 업데이트를 마쳤으면 찾아 둔 새 버전이 지금 이 버전이다.
+    let own = state.found.get(selfupdate::ID);
+    if own.is_some_and(|release| !exe::newer(&release.version, env!("CARGO_PKG_VERSION"))) {
+        state.found.remove(selfupdate::ID);
+    }
+    let show = match start {
+        Start::Normal => config.settings.show_panel_on_startup,
+        Start::Tray => false,
+        Start::Updated => true,
+    };
 
     // SAFETY: 이 스레드에서만 창을 만들고 메시지를 처리한다. 넘기는 값은 호출이 끝날 때까지 살아 있다.
     unsafe {
@@ -364,6 +418,7 @@ pub fn run(store: Store, exe: PathBuf, show: bool, auto_run: bool) -> Result<()>
         let gfx = Gfx::new()?;
         let theme = Theme::system();
         let backup = BackupPage::new(store.base(), &exe);
+        let updates = UpdatesPage::new(store.base());
         let app = App {
             shared: Shared {
                 list: catalog::entries(&config),
@@ -380,6 +435,7 @@ pub fn run(store: Store, exe: PathBuf, show: bool, auto_run: bool) -> Result<()>
                 theme,
                 backup,
                 SettingsPage::new(exe.clone()),
+                updates,
             ),
             menu: Menu::new(gfx, menu, theme),
             store,
@@ -390,6 +446,8 @@ pub fn run(store: Store, exe: PathBuf, show: bool, auto_run: bool) -> Result<()>
             events,
             icon: HICON(icon.0),
             hotkeys: Vec::new(),
+            clicked: None,
+            next: None,
         };
         app.load_icons(&app.shared.list, vec![(EXE_ICON.into(), exe)]);
         APP.with(|slot| *slot.borrow_mut() = Some(app));
@@ -408,10 +466,17 @@ pub fn run(store: Store, exe: PathBuf, show: bool, auto_run: bool) -> Result<()>
         if auto_run {
             manage::auto_run();
         }
+        updates::start_timer();
+        if start == Start::Updated {
+            selfupdate::ready();
+            let title = concat!("버전 ", env!("CARGO_PKG_VERSION"), "로 바꿨습니다");
+            let text = "문제가 있으면 소개 페이지에서 이전 버전을 받을 수 있습니다.";
+            balloon(true, title, text, Action::ShowPanel);
+        }
         let result = message_loop(panel, menu, &edits);
         tray(NIM_DELETE, |_| {});
-        APP.with(|slot| slot.borrow_mut().take());
-        result
+        let app = APP.with(|slot| slot.borrow_mut().take());
+        result.map(|()| app.and_then(|app| app.next))
     }
 }
 
@@ -519,6 +584,12 @@ impl App {
                 Event::BackupProgress(done, total, name) => {
                     self.panel.backup.set_progress((done, total, name));
                 }
+                Event::Installing(id, done, total) => {
+                    self.panel.updates.set_progress(id, done, total);
+                }
+                Event::Repos(round, news) => {
+                    self.panel.repos.receive(round, news);
+                }
                 other => rest.push(other),
             }
         }
@@ -552,10 +623,14 @@ fn perform(action: Action) {
         Action::OpenLocation(id) => {
             let target = with(|app| {
                 let entry = app.shared.list.iter().find(|entry| entry.id == id)?;
-                Some(paths::resolve(app.store.base(), &entry.target))
+                let target = paths::resolve(app.store.base(), &entry.target);
+                match entry.kind {
+                    Kind::Folder => Some(target),
+                    _ => target.parent().map(Path::to_path_buf),
+                }
             });
-            if let Some(dir) = target.flatten().as_deref().and_then(Path::parent) {
-                report(launch::open_folder(dir));
+            if let Some(dir) = target.flatten() {
+                report(launch::open_folder(&dir));
             }
         }
         Action::CopyTarget(id) => {
@@ -676,6 +751,25 @@ fn perform(action: Action) {
                 report(launch::open_folder(&dir));
             }
         }
+        Action::ToggleDaily => updates::toggle_daily(),
+        Action::ToggleAutoUpdate => manage::draft(|draft| draft.auto_update ^= true),
+        Action::ShowUpdates => updates::show(),
+        Action::CheckUpdates => updates::check(),
+        Action::PickUpdate(id) => {
+            with(|app| app.panel.updates.toggle(&id));
+        }
+        Action::StartUpdate => updates::start(),
+        Action::StopUpdate => {
+            with(|app| app.panel.updates.stop());
+        }
+        Action::CloseAndUpdate(id) => updates::close_and_update(&id),
+        Action::Revert(id) => updates::revert(&id),
+        Action::OpenPage(id) => updates::open_page(&id),
+        Action::ShowRepos(id) => updates::show_repos(&id),
+        Action::Fetch => updates::fetch(),
+        Action::Repo(index) => updates::open_repo(index, OpenWith::VsCode),
+        Action::OpenRepo(index, way) => updates::open_repo(index, way),
+        Action::OpenRepoPage(index) => updates::open_repo_page(index),
     }
     redraw(panel);
     redraw(edit);
@@ -704,7 +798,7 @@ fn open(id: &str, admin: bool) {
     if target.is_some_and(|target| !target.exists()) {
         return manage::edit(id, "대상이 없습니다. 위치를 다시 고르세요.");
     }
-    if report(launch::open(&base, &config, id, admin)) != Some(true) {
+    if !updates::open_repos(id) && report(launch::open(&base, &config, id, admin)) != Some(true) {
         return;
     }
     let saved = with(|app| {
@@ -744,8 +838,16 @@ fn quit() {
     {
         return;
     }
+    let installing = with(|app| app.panel.updates.installing()).unwrap_or(false);
+    if installing && !dialog::confirm("업데이트하는 중입니다.\n\n업데이트를 중지하고 종료할까요?")
+    {
+        return;
+    }
     save_window();
-    with(|app| app.panel.backup.stop_and_wait());
+    with(|app| {
+        app.panel.backup.stop_and_wait();
+        app.panel.updates.stop_and_wait();
+    });
     // SAFETY: 메시지 루프를 끝낸다.
     unsafe { PostQuitMessage(0) };
 }
@@ -1155,6 +1257,12 @@ fn tray_event(event: u32, at: POINT) {
                 show_menu(Content::Tray, Some(at));
             }
         }
+        NIN_BALLOONUSERCLICK => {
+            show_panel();
+            if let Some(action) = with(|app| app.clicked.take()).flatten() {
+                perform(action);
+            }
+        }
         _ => {}
     }
 }
@@ -1188,12 +1296,13 @@ fn backup_done(result: Result<Report, String>) {
                 "폴더 백업 화면에서 자세한 내용을 볼 수 있습니다.",
             )
         };
-        balloon(good, title, text);
+        balloon(good, title, text, Action::ShowPanel);
     }
 }
 
-/// 트레이 아이콘에서 띄우는 알림.
-fn balloon(good: bool, title: &str, text: &str) {
+/// 트레이 아이콘에서 띄우는 알림. 누르면 창을 열고 `click`을 한다.
+fn balloon(good: bool, title: &str, text: &str, click: Action) {
+    with(|app| app.clicked = Some(click));
     tray(NIM_MODIFY, |data| {
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = if good { NIIF_INFO } else { NIIF_WARNING };
@@ -1285,19 +1394,17 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
         VK_APPS if on_panel => {
             let place = with(|app| {
                 let ui = &app.panel.ui;
-                let Some(Action::Open { id, .. }) = &ui.focus else {
-                    return None;
-                };
+                let content = context(ui.focus.as_ref()?)?;
                 let hit = ui
                     .hits
                     .iter()
                     .find(|x| Some(&x.action) == ui.focus.as_ref())?;
                 let factor = ui.canvas.scale();
                 let x = (hit.area.left + 44.0) * factor;
-                Some((id.clone(), x as i32, (hit.area.bottom * factor) as i32))
+                Some((content, x as i32, (hit.area.bottom * factor) as i32))
             });
-            if let Some((id, x, y)) = place.flatten() {
-                show_menu(Content::Context(id), Some(to_screen(panel, x, y)));
+            if let Some((content, x, y)) = place.flatten() {
+                show_menu(content, Some(to_screen(panel, x, y)));
             }
             None
         }
@@ -1336,6 +1443,15 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
         }
     }
     true
+}
+
+/// 이 자리에서 여는 오른쪽 메뉴.
+fn context(action: &Action) -> Option<Content> {
+    match action {
+        Action::Open { id, .. } => Some(Content::Context(id.clone())),
+        Action::Repo(index) => Some(Content::Repo(*index)),
+        _ => None,
+    }
 }
 
 fn to_screen(window: HWND, x: i32, y: i32) -> POINT {
@@ -1558,8 +1674,8 @@ extern "system" fn window_proc(
             }
             WM_RBUTTONUP if is_panel => {
                 let at = point(lparam);
-                if let Some(Action::Open { id, .. }) = action_at(window, at) {
-                    show_menu(Content::Context(id), Some(to_screen(window, at.x, at.y)));
+                if let Some(content) = action_at(window, at).as_ref().and_then(context) {
+                    show_menu(content, Some(to_screen(window, at.x, at.y)));
                 }
                 LRESULT(0)
             }
@@ -1597,6 +1713,11 @@ extern "system" fn window_proc(
                     match event {
                         Event::BackupDone(result) => backup_done(result),
                         Event::AutoRun(results) => manage::auto_run_done(results),
+                        Event::Checked(id, result) => updates::checked(id, result),
+                        Event::CheckDone => updates::check_done(),
+                        Event::Installed(id, outcome) => updates::installed(id, outcome),
+                        Event::Reverted(id, result) => updates::reverted(id, result),
+                        Event::InstallDone(ready) => updates::install_done(ready),
                         Event::Press(action) => perform(action),
                         _ => {}
                     }
@@ -1605,6 +1726,10 @@ extern "system" fn window_proc(
                 if let Some((_, menu, _)) = handles() {
                     redraw(menu);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if is_panel => {
+                updates::tick();
                 LRESULT(0)
             }
             WM_TRAY => {

@@ -83,7 +83,12 @@ pub const SSH_DIR: &str = ".ssh";
 pub const VSCODE_DATA_DIR: &str = "VSCode/data";
 
 fn default_exclude() -> Vec<String> {
-    vec![SSH_DIR.into(), format!("{DATA_DIR}/{BACKUP_DIR}")]
+    vec![
+        SSH_DIR.into(),
+        format!("{DATA_DIR}/{BACKUP_DIR}"),
+        // 내려받는 중인 새 버전.
+        format!("{DATA_DIR}/update"),
+    ]
 }
 
 /// `앱폴더이름_yymmdd.exe`

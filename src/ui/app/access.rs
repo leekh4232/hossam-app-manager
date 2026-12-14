@@ -11,7 +11,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use hossam_app_manager::{
     autostart::Registered,
     catalog::Kind,
-    model::{Browser, OpenWith},
+    model::{Browser, OpenWith, UpdateCheck},
 };
 use windows::{
     Win32::{
@@ -34,7 +34,7 @@ use windows_core::IUnknownImpl;
 use super::{Action, App, Event, Slot, handles, redraw, to_screen, with};
 use crate::ui::{
     canvas::scale,
-    form_page::{ARGS, GROUP, NAME, TARGET},
+    form_page::{ARGS, GROUP, NAME, SOURCE, TARGET},
     panel::Page,
 };
 
@@ -122,6 +122,7 @@ pub fn name_edits() {
     names[NAME] = "이름";
     names[ARGS] = "실행 인자";
     names[GROUP] = "그룹";
+    names[SOURCE] = "업데이트 출처";
     // SAFETY: COM을 켠 화면 스레드이고 문자열은 호출이 끝날 때까지 살아 있다.
     unsafe {
         let service: Result<IAccPropServices> =
@@ -201,6 +202,7 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
                 OpenWith::Explorer => "파일 탐색기로 열기",
                 OpenWith::VsCode => "VS Code로 열기",
                 OpenWith::Terminal => "터미널로 열기",
+                OpenWith::Repos => "저장소 표로 열기",
             };
             chosen(text.into(), draft.is_some_and(|x| x.open_with == *value))
         }
@@ -273,6 +275,47 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
             "켤 때 창 열기".into(),
             Role::Check(settings.show_panel_on_startup),
         ),
+        Action::ToggleDaily => (
+            "하루에 한 번 새 버전 확인하기".into(),
+            Role::Check(settings.update_check == UpdateCheck::Daily),
+        ),
+        Action::ToggleAutoUpdate => (
+            "새 버전이 나오면 묻지 않고 설치".into(),
+            Role::Check(draft.is_some_and(|x| x.auto_update)),
+        ),
+        Action::PickUpdate(id) => {
+            let page = &app.panel.updates;
+            let on = page.is_picked(&app.shared.state, id);
+            (page.describe(id), Role::Check(on))
+        }
+        Action::Revert(id) => {
+            let text = app.panel.updates.describe(id);
+            (format!("되돌리기, {text}"), Role::Button)
+        }
+        Action::CloseAndUpdate(id) => {
+            let text = app.panel.updates.describe(id);
+            (format!("닫고 업데이트, {text}"), Role::Button)
+        }
+        Action::OpenPage(id) => {
+            let text = app.panel.updates.describe(id);
+            (format!("공식 페이지 열기, {text}"), Role::Button)
+        }
+        Action::Repo(index) => (app.panel.repos.describe(*index), Role::Item),
+        Action::OpenRepo(_, way) => button(match way {
+            OpenWith::VsCode => "VS Code로 열기",
+            OpenWith::Terminal => "터미널로 열기",
+            _ => "탐색기로 열기",
+        }),
+        Action::ShowUpdates => button("업데이트"),
+        Action::CheckUpdates => button("새 버전 다시 확인"),
+        Action::StartUpdate => {
+            let count = app.panel.updates.picked(&app.shared.state).len();
+            (format!("{count}개 업데이트"), Role::Button)
+        }
+        Action::StopUpdate => button("업데이트 중지"),
+        Action::ShowRepos(_) => button("저장소 표 보기"),
+        Action::Fetch => button("원격 확인"),
+        Action::OpenRepoPage(_) => button("웹 페이지 열기"),
         Action::Add(kind) => button(match kind {
             Kind::App => "앱 추가",
             Kind::Folder => "폴더 추가",

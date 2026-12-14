@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use hossam_app_manager::{
     backup::{self, Report},
-    model, paths, pstart,
+    install, model, paths, pstart, selfupdate,
     store::Store,
 };
 
@@ -23,7 +23,7 @@ const PARTIAL: u8 = 3;
 pub fn is_quiet(args: &[String]) -> bool {
     args.iter().any(|arg| {
         let arg = arg.to_ascii_lowercase();
-        matches!(arg.as_str(), "--quiet" | "/y" | "-y")
+        matches!(arg.as_str(), "--quiet" | "/y" | "-y" | selfupdate::FLAG)
     })
 }
 
@@ -37,13 +37,29 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     let store = Store::new(base);
     match args.first().map(String::as_str) {
         // --tray는 창을 열지 않고 트레이에서 시작한다.
-        None | Some("--tray") => {
-            let Some(_only) = ui::SingleInstance::claim()? else {
+        None | Some("--tray" | selfupdate::FLAG) => {
+            let Some(only) = ui::SingleInstance::claim()? else {
                 return Ok(ExitCode::SUCCESS);
             };
+            let start = match args.first().map(String::as_str) {
+                None => ui::Start::Normal,
+                Some(selfupdate::FLAG) => ui::Start::Updated,
+                Some(_) => ui::Start::Tray,
+            };
+            if start != ui::Start::Updated {
+                selfupdate::clean(&store, &exe);
+            }
+            for text in install::recover_all(&store) {
+                dialog::warning(is_quiet(args), &text);
+            }
             // PStart에서 막 옮겼으면 그 앱들은 PStart가 이미 실행했을 수 있다.
             let imported = first_run(&store)?;
-            ui::run(store, exe.clone(), args.is_empty(), !imported)?;
+            let auto_run = !imported && start != ui::Start::Updated;
+            if let Some(version) = ui::run(store, exe.clone(), start, auto_run)? {
+                // 새 버전이 실행 중 표시를 차지할 수 있게 놓아준다.
+                drop(only);
+                replace_self(&Store::new(base), &exe, &version)?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Some("--backup") => make_backup(base, &exe, &args[1..]),
@@ -53,6 +69,21 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         }
         Some(other) => bail!("알 수 없는 옵션입니다: {other}"),
     }
+}
+
+/// 받아 둔 새 버전으로 바꾼다. 켜지지 않으면 이유를 알리고 이전 버전을 다시 켠다.
+fn replace_self(store: &Store, exe: &Path, version: &str) -> Result<()> {
+    let Err(error) = selfupdate::switch(store, exe) else {
+        return Ok(());
+    };
+    // 같은 버전을 다시 권하지 않는다.
+    let mut state = store.load_state()?;
+    let record = state.apps.entry(selfupdate::ID.into()).or_default();
+    record.skipped = version.into();
+    store.save_state(&state)?;
+    std::process::Command::new(exe).spawn()?;
+    dialog::error(false, &format!("{error:#}"));
+    Ok(())
 }
 
 /// 저장된 목록이 없고 PStart를 쓰던 폴더라면 가져올지 묻는다. 가져왔으면 `true`.

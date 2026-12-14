@@ -9,7 +9,7 @@ use crate::{
     hotkey::{self, Command, Hotkey},
     launch,
     model::{self, App, Browser, Config, Folder, Group, Item, OpenWith, Site, unique_id},
-    paths,
+    paths, update,
 };
 
 /// 편집 화면의 내용. `id`가 없으면 새 항목이다.
@@ -28,6 +28,9 @@ pub struct Draft {
     pub hide_from_tray: bool,
     pub open_with: OpenWith,
     pub browser: Browser,
+    /// 업데이트 출처를 나타내는 글. 비어 있으면 자동으로 찾는다.
+    pub source: String,
+    pub auto_update: bool,
 }
 
 impl Draft {
@@ -45,6 +48,8 @@ impl Draft {
             hide_from_tray: false,
             open_with: OpenWith::default(),
             browser: Browser::default(),
+            source: String::new(),
+            auto_update: false,
         }
     }
 
@@ -64,6 +69,8 @@ impl Draft {
                 draft.hotkey = app.hotkey.clone();
                 draft.run_on_startup = app.run_on_startup;
                 draft.hide_from_tray = app.hide_from_tray;
+                draft.source = update::to_text(app.update.as_deref());
+                draft.auto_update = app.auto_update;
             }
             Kind::Folder => {
                 let folder = config.folders.iter().find(|x| x.id == id)?;
@@ -101,6 +108,8 @@ impl Draft {
         match self.kind {
             Kind::App => {
                 // 이 화면에 없는 정보(설명 등)는 그대로 둔다.
+                let old = find_app(config, &id).cloned().unwrap_or_default();
+                let source = update::from_text(&self.source, old.update.as_deref())?;
                 let app = App {
                     id: id.clone(),
                     name,
@@ -110,7 +119,9 @@ impl Draft {
                     hotkey,
                     run_on_startup: self.run_on_startup,
                     hide_from_tray: self.hide_from_tray,
-                    ..find_app(config, &id).cloned().unwrap_or_default()
+                    update: source.map(Box::new),
+                    auto_update: self.auto_update,
+                    ..old
                 };
                 if !moved && let Some((list, index)) = parent(&mut config.items, &id) {
                     list[index] = Item::App(app);
@@ -323,6 +334,15 @@ fn remove_app(config: &mut Config, id: &str) {
     if let Some((list, index)) = parent(&mut config.items, id) {
         list.remove(index);
         prune(&mut config.items);
+    }
+}
+
+/// 업데이트로 파일 이름이 바뀐 앱의 경로를 고친다.
+pub fn set_path(config: &mut Config, id: &str, path: String) {
+    if let Some((list, index)) = parent(&mut config.items, id)
+        && let Item::App(app) = &mut list[index]
+    {
+        app.path = path;
     }
 }
 

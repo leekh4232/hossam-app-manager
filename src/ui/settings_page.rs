@@ -2,7 +2,10 @@
 
 use std::path::PathBuf;
 
-use hossam_app_manager::autostart::{self, Registered};
+use hossam_app_manager::{
+    autostart::{self, Registered},
+    model::UpdateCheck,
+};
 
 use super::{
     app::{Action, Shared, Slot},
@@ -34,7 +37,7 @@ impl SettingsPage {
         let settings = &shared.config.settings;
         widgets::heading(ui, "설정", "바꾸면 바로 저장합니다.", width);
 
-        widgets::label(ui, "시작", 118.0, width);
+        widgets::label(ui, "기본 동작", 118.0, width);
         let elsewhere = self.login == Registered::Elsewhere;
         let items = vec![
             Choice {
@@ -54,6 +57,13 @@ impl SettingsPage {
                 on: settings.show_panel_on_startup,
                 warn: false,
                 action: Action::ToggleShowPanel,
+            },
+            Choice {
+                title: "하루에 한 번 새 버전 확인하기",
+                detail: "찾으면 알려 주고, 설치는 직접 고릅니다",
+                on: settings.update_check == UpdateCheck::Daily,
+                warn: false,
+                action: Action::ToggleDaily,
             },
         ];
         let bottom = widgets::choices(ui, width, 144.0, false, items);

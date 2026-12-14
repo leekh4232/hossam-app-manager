@@ -35,6 +35,10 @@ pub mod glyph {
     pub const DELETE: &str = "\u{e74d}";
     pub const UP: &str = "\u{e74a}";
     pub const DOWN: &str = "\u{e74b}";
+    pub const UPDATE: &str = "\u{e72c}";
+    pub const LIST: &str = "\u{e8fd}";
+    pub const CODE: &str = "\u{e943}";
+    pub const TERMINAL: &str = "\u{e756}";
     pub const SHIELD: &str = "\u{ea18}";
 }
 

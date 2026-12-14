@@ -2,7 +2,10 @@
 
 use std::{rc::Rc, time::Instant};
 
-use hossam_app_manager::catalog::{Entry, Kind};
+use hossam_app_manager::{
+    catalog::{Entry, Kind},
+    model::OpenWith,
+};
 use windows::Win32::Foundation::HWND;
 
 use super::{
@@ -20,6 +23,8 @@ pub enum Content {
     Tray,
     List(Kind),
     Context(String),
+    /// 저장소 표의 한 줄.
+    Repo(usize),
 }
 
 pub struct Menu {
@@ -104,6 +109,10 @@ impl Menu {
             Content::Context(id) => {
                 width = 230.0;
                 (context_rows(shared, id), Vec::new())
+            }
+            Content::Repo(index) => {
+                width = 230.0;
+                (repo_rows(*index), Vec::new())
             }
         };
         self.content = content;
@@ -279,6 +288,16 @@ fn list_rows(shared: &Shared, kind: Kind) -> (Vec<Row>, Vec<Row>) {
     (rows, vec![back])
 }
 
+fn repo_rows(index: usize) -> Vec<Row> {
+    let open = |way: OpenWith| Action::OpenRepo(index, way);
+    vec![
+        command(glyph::CODE, "VS Code로 열기", open(OpenWith::VsCode)),
+        command(glyph::FOLDER, "탐색기로 열기", open(OpenWith::Explorer)),
+        command(glyph::TERMINAL, "터미널로 열기", open(OpenWith::Terminal)),
+        command(glyph::GLOBE, "웹 페이지 열기", Action::OpenRepoPage(index)),
+    ]
+}
+
 fn context_rows(shared: &Shared, id: &str) -> Vec<Row> {
     let Some(entry) = shared.list.iter().find(|entry| entry.id == id) else {
         return Vec::new();
@@ -309,7 +328,9 @@ fn context_rows(shared: &Shared, id: &str) -> Vec<Row> {
             command(glyph::FILE, "경로 복사", copy),
         ],
         Kind::Folder => vec![
-            command(glyph::FOLDER, "열기", open),
+            command(glyph::WINDOW, "열기", open),
+            command(glyph::FOLDER, "탐색기로 열기", location),
+            command(glyph::LIST, "저장소 표 보기", Action::ShowRepos(id.into())),
             command(glyph::FILE, "경로 복사", copy),
         ],
         Kind::Site => vec![

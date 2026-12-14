@@ -44,16 +44,7 @@ pub fn open(base: &Path, config: &Config, id: &str, admin: bool) -> Result<bool>
         if !target.is_dir() {
             bail!("폴더가 아닙니다.\n{}", target.display());
         }
-        return match folder.open_with {
-            OpenWith::Explorer => execute(&target.to_string_lossy(), "", &target),
-            OpenWith::VsCode => {
-                let code = find_vscode(base, config).context("VS Code를 찾지 못했습니다.")?;
-                execute(&code.to_string_lossy(), &quote(&target), &target)
-            }
-            // 경로를 인자로 넘기면 ';'이 든 이름에서 잘못 나뉜다. 작업 폴더로 넘긴다.
-            OpenWith::Terminal => execute("wt.exe", "-d .", &target)
-                .or_else(|_| execute("powershell.exe", "-NoExit", &target)),
-        };
+        return open_dir(base, config, &target, folder.open_with);
     }
     if let Some(site) = config.sites.iter().find(|x| x.id == id) {
         let url = web_address(&site.url)?;
@@ -64,6 +55,26 @@ pub fn open(base: &Path, config: &Config, id: &str, admin: bool) -> Result<bool>
         };
     }
     bail!("등록되지 않은 항목입니다: {id}")
+}
+
+/// 등록된 폴더나 그 안의 저장소를 연다.
+pub fn open_dir(base: &Path, config: &Config, target: &Path, with: OpenWith) -> Result<bool> {
+    match with {
+        // 저장소 표는 화면이 맡는다. 화면이 없으면 폴더를 연다.
+        OpenWith::Explorer | OpenWith::Repos => execute(&target.to_string_lossy(), "", target),
+        OpenWith::VsCode => {
+            let code = find_vscode(base, config).context("VS Code를 찾지 못했습니다.")?;
+            execute(&code.to_string_lossy(), &quote(target), target)
+        }
+        // 경로를 인자로 넘기면 ';'이 든 이름에서 잘못 나뉜다. 작업 폴더로 넘긴다.
+        OpenWith::Terminal => execute("wt.exe", "-d .", target)
+            .or_else(|_| execute("powershell.exe", "-NoExit", target)),
+    }
+}
+
+/// 웹 페이지를 기본 브라우저로 연다.
+pub fn open_page(url: &str) -> Result<bool> {
+    execute(&web_address(url)?, "", Path::new("."))
 }
 
 /// 항목이 든 폴더를 탐색기로 연다.

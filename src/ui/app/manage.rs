@@ -11,9 +11,10 @@ use hossam_app_manager::{
     autostart::{self, Registered},
     catalog::{self, Entry, Kind},
     edit::{self, Draft},
+    git,
     hotkey::{self, Command, Hotkey},
     launch,
-    model::{self, Config},
+    model::{self, Config, OpenWith},
     paths, shortcut,
 };
 use windows::{
@@ -46,12 +47,12 @@ use super::{
         panel::Page,
     },
     Action, App, Event, Slot, access, balloon, focus_target, handles, hide_panel, open, redraw,
-    report, show_menu, show_panel, sync_edits, with,
+    report, show_menu, show_panel, sync_edits, updates, with,
 };
 use crate::dialog;
 
 /// 목록이나 설정을 바꾸고 저장한다. 저장하지 못하면 화면의 내용도 바꾸지 않는다.
-fn change<T>(f: impl FnOnce(&Path, &mut Config) -> Result<T>) -> Result<T> {
+pub fn change<T>(f: impl FnOnce(&Path, &mut Config) -> Result<T>) -> Result<T> {
     let result = with(|app| {
         // apps.json을 손으로 고쳤을 수 있다. 다시 읽어서 그 내용을 덮어쓰지 않는다.
         let mut config = app.store.load_config()?.unwrap_or_default();
@@ -89,8 +90,31 @@ impl App {
             self.menu.ui.canvas.release();
             self.load_icons(&changed, Vec::new());
         }
+        // 파일이나 출처를 바꾼 앱에 전에 찾은 버전을 설치하지 않는다.
+        let source = |app: &model::App| (app.path.clone(), app.update.clone());
+        let before: HashMap<String, _> = model::apps(&self.shared.config.items)
+            .into_iter()
+            .map(|app| (app.id.clone(), source(app)))
+            .collect();
+        for app in model::apps(&config.items) {
+            if before.get(&app.id).is_some_and(|old| *old != source(app)) {
+                self.shared.state.found.remove(&app.id);
+                self.panel.updates.checks.remove(&app.id);
+            }
+        }
         self.shared.list = list;
         self.shared.config = config;
+        self.panel.updates.refresh(&self.shared);
+    }
+
+    /// 업데이트한 exe의 새 아이콘을 읽는다.
+    pub fn reload_icon(&mut self, id: &str) {
+        self.shared.icons.remove(id);
+        self.panel.ui.canvas.release();
+        self.menu.ui.canvas.release();
+        let entry = self.shared.list.iter().find(|entry| entry.id == id);
+        let entry: Vec<Entry> = entry.cloned().into_iter().collect();
+        self.load_icons(&entry, Vec::new());
     }
 }
 
@@ -102,6 +126,7 @@ pub fn show_form(draft: Draft, error: &str) {
         draft.name.clone(),
         draft.args.clone(),
         draft.group.clone(),
+        draft.source.clone(),
     ];
     let Some(edits) = with(|app| {
         app.panel.form = Some(FormPage::new(draft, error, &app.shared.list));
@@ -156,6 +181,13 @@ pub fn set_field(index: usize, text: &str) {
     }
 }
 
+/// 저장소를 모아 둔 폴더를 새로 추가하면 저장소 표로 여는 것을 먼저 골라 둔다.
+fn suggest_table(draft: &mut Draft, path: &Path) {
+    if draft.id.is_none() && draft.kind == Kind::Folder && git::has_repos(path) {
+        draft.open_with = OpenWith::Repos;
+    }
+}
+
 pub fn browse(panel: HWND) {
     let now = with(|app| {
         let draft = &app.panel.form.as_ref()?.draft;
@@ -172,6 +204,7 @@ pub fn browse(panel: HWND) {
         && let Some(path) = dialog::pick(panel, folder, &start)
     {
         set_field(TARGET, &paths::to_stored(&base, &path));
+        draft(|draft| suggest_table(draft, &path));
         focus_field(NAME);
     }
 }
@@ -238,6 +271,7 @@ pub fn delete(id: &str) {
             app.store.save_state(&app.shared.state)
         });
         saved.and_then(report);
+        updates::forget(id);
     }
 }
 
@@ -289,7 +323,12 @@ pub fn dropped(drop: HDROP) {
     let _ = unsafe { SetForegroundWindow(panel) };
     let mut drafts: Vec<Draft> = paths
         .iter()
-        .map(|path| shortcut::draft(&base, path))
+        .map(|path| {
+            let mut draft = shortcut::draft(&base, path);
+            let target = paths::resolve(&base, &draft.target);
+            suggest_table(&mut draft, &target);
+            draft
+        })
         .collect();
     if drafts.len() == 1 {
         show_form(drafts.remove(0), "");
@@ -426,7 +465,8 @@ pub fn report_blocked() {
     });
     if let Some(list) = blocked.filter(|list| !list.is_empty()) {
         let text = format!("다른 프로그램이 쓰고 있습니다: {list}\n설정에서 바꿀 수 있습니다.");
-        balloon(false, "쓸 수 없는 단축키가 있습니다", &text);
+        let click = Action::ShowSettings;
+        balloon(false, "쓸 수 없는 단축키가 있습니다", &text, click);
     }
 }
 
@@ -613,7 +653,8 @@ pub fn auto_run_done(results: Vec<(String, bool)>) {
         failed.join(", ")
     });
     if let Some(failed) = failed.filter(|failed| !failed.is_empty()) {
-        balloon(false, "함께 실행하지 못한 앱이 있습니다", &failed);
+        let click = Action::ShowPanel;
+        balloon(false, "함께 실행하지 못한 앱이 있습니다", &failed, click);
     }
 }
 

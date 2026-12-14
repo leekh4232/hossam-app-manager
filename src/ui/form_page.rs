@@ -4,6 +4,7 @@ use hossam_app_manager::{
     catalog::{Entry, Kind},
     edit::Draft,
     model::{Browser, OpenWith},
+    update,
 };
 
 use super::{
@@ -18,6 +19,7 @@ pub const TARGET: usize = 1;
 pub const NAME: usize = 2;
 pub const ARGS: usize = 3;
 pub const GROUP: usize = 4;
+pub const SOURCE: usize = 5;
 
 /// 이름표와 입력 칸 한 줄의 높이.
 const BLOCK: f32 = 66.0;
@@ -35,6 +37,7 @@ struct Layout {
     name: Rect,
     args: Option<Rect>,
     group: Rect,
+    source: Option<Rect>,
     opener: Option<Rect>,
     hotkey: Rect,
     checks: f32,
@@ -71,6 +74,7 @@ impl FormPage {
             NAME => &mut self.draft.name,
             ARGS => &mut self.draft.args,
             GROUP => &mut self.draft.group,
+            SOURCE => &mut self.draft.source,
             _ => return,
         };
         if *place != text {
@@ -80,17 +84,25 @@ impl FormPage {
     }
 
     /// 비어 있는 입력 칸의 안내 글.
-    pub fn cue(&self, index: usize) -> &'static str {
-        match (index, self.draft.kind) {
+    pub fn cue(&self, index: usize) -> String {
+        if index == SOURCE {
+            // 따로 적지 않아도 되는 앱이면 자동으로 연결한 곳을 보여 준다.
+            return match update::known_text(&self.draft.target) {
+                Some(text) => format!("자동: {text}"),
+                None => "소유자/저장소".into(),
+            };
+        }
+        let text = match (index, self.draft.kind) {
             (TARGET, Kind::App) => "파일을 창에 끌어다 놓아도 됩니다",
             (TARGET, Kind::Folder) => "폴더를 창에 끌어다 놓아도 됩니다",
             (TARGET, Kind::Site) => "예: ham.hossam.kr",
             (NAME, Kind::App) => "비우면 파일 이름을 씁니다",
             (NAME, Kind::Folder) => "비우면 폴더 이름을 씁니다",
             (NAME, Kind::Site) => "비우면 주소를 씁니다",
-            (ARGS, _) => "없으면 비워 두기",
+            (ARGS, _) | (GROUP, Kind::App) => "없으면 비워 두기",
             _ => "비우면 그룹에 넣지 않습니다",
-        }
+        };
+        text.into()
     }
 
     fn layout(&self, width: f32, browse: f32) -> Layout {
@@ -114,7 +126,8 @@ impl FormPage {
                 name: area(1.0),
                 args: Some(rect(16.0, line(2.0), half, 34.0)),
                 hotkey: rect(28.0 + half, line(2.0), half, 34.0),
-                group: area(3.0),
+                group: rect(16.0, line(3.0), half, 34.0),
+                source: Some(rect(28.0 + half, line(3.0), half, 34.0)),
                 opener: None,
                 checks: after(3.0) + 38.0,
             }
@@ -125,6 +138,7 @@ impl FormPage {
                 name: area(1.0),
                 args: None,
                 group: area(2.0),
+                source: None,
                 opener: Some(rect(16.0, after(3.0), full, 38.0)),
                 hotkey: rect(16.0, after(4.0) + 4.0, half, 34.0),
                 checks: 0.0,
@@ -141,6 +155,7 @@ impl FormPage {
             (GROUP, layout.group),
         ];
         edits.extend(layout.args.map(|area| (ARGS, area)));
+        edits.extend(layout.source.map(|area| (SOURCE, area)));
         edits
     }
 
@@ -182,6 +197,9 @@ impl FormPage {
             self.draw_hotkey(ui, shared, layout.hotkey);
         }
         self.field(ui, layout.group, "그룹", GROUP);
+        if let Some(area) = layout.source {
+            self.field(ui, area, "업데이트 출처(GitHub)", SOURCE);
+        }
         self.draw_groups(ui, layout.group.bottom + 5.0, width);
 
         if let Some(area) = layout.opener {
@@ -200,6 +218,11 @@ impl FormPage {
                     "트레이 메뉴에서 숨기기",
                     draft.hide_from_tray,
                     Action::ToggleHidden,
+                ),
+                (
+                    "새 버전이 나오면 묻지 않고 설치",
+                    draft.auto_update,
+                    Action::ToggleAutoUpdate,
                 ),
             ];
             for (index, (text, on, action)) in checks.into_iter().enumerate() {
@@ -259,17 +282,18 @@ impl FormPage {
         }
     }
 
-    fn openers(&self) -> (&'static str, [(&'static str, bool, Action); 3]) {
+    fn openers(&self) -> (&'static str, Vec<(&'static str, bool, Action)>) {
         if self.draft.kind == Kind::Folder {
             let items = [
-                ("파일 탐색기", OpenWith::Explorer),
+                ("탐색기", OpenWith::Explorer),
                 ("VS Code", OpenWith::VsCode),
                 ("터미널", OpenWith::Terminal),
+                ("저장소 표", OpenWith::Repos),
             ];
             let items = items.map(|(text, value)| {
                 (text, self.draft.open_with == value, Action::OpenWith(value))
             });
-            ("여는 방법", items)
+            ("여는 방법", items.into())
         } else {
             let items = [
                 ("기본 브라우저", Browser::Default),
@@ -278,7 +302,7 @@ impl FormPage {
             ];
             let items = items
                 .map(|(text, value)| (text, self.draft.browser == value, Action::Browser(value)));
-            ("여는 브라우저", items)
+            ("여는 브라우저", items.into())
         }
     }
 }

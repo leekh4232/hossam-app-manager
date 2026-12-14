@@ -11,9 +11,11 @@ use super::{
     canvas::{Align, Font, Gfx, Rect, rect},
     form_page::FormPage,
     import_page::ImportPage,
+    repos_page::ReposPage,
     settings_page::SettingsPage,
     surface::{Surface, glyph},
     theme::Theme,
+    updates_page::{self, UpdatesPage},
     widgets::{self, Scroll},
 };
 
@@ -28,6 +30,8 @@ pub enum Page {
     Form,
     Settings,
     Import,
+    Updates,
+    Repos,
 }
 
 pub struct Panel {
@@ -38,6 +42,8 @@ pub struct Panel {
     pub form: Option<FormPage>,
     pub settings: SettingsPage,
     pub import: ImportPage,
+    pub updates: UpdatesPage,
+    pub repos: ReposPage,
     pub tab: Kind,
     query: String,
     scroll: Scroll,
@@ -72,6 +78,7 @@ impl Panel {
         theme: Theme,
         backup: BackupPage,
         settings: SettingsPage,
+        updates: UpdatesPage,
     ) -> Self {
         Self {
             ui: Surface::new(gfx, hwnd, theme),
@@ -80,6 +87,8 @@ impl Panel {
             form: None,
             settings,
             import: ImportPage::default(),
+            updates,
+            repos: ReposPage::default(),
             tab: Kind::App,
             query: String::new(),
             scroll: Scroll::default(),
@@ -133,10 +142,10 @@ impl Panel {
     }
 
     /// 비어 있는 입력 칸의 안내 글.
-    pub fn cue(&self, index: usize) -> &'static str {
+    pub fn cue(&self, index: usize) -> String {
         match &self.form {
             Some(form) if index > 0 => form.cue(index),
-            _ => "앱, 폴더, 사이트 검색",
+            _ => "앱, 폴더, 사이트 검색".into(),
         }
     }
 
@@ -159,6 +168,8 @@ impl Panel {
             }
             Page::Settings => self.settings.draw(&mut self.ui, shared, width, height),
             Page::Import => self.import.draw(&mut self.ui, width, height),
+            Page::Updates => self.updates.draw(&mut self.ui, shared, width, height),
+            Page::Repos => self.repos.draw(&mut self.ui, width, height),
         }
         self.ui.canvas.end()
     }
@@ -170,6 +181,8 @@ impl Panel {
             Page::Form => self.form.as_ref().map_or("", FormPage::title),
             Page::Settings => "설정",
             Page::Import => "가져오기",
+            Page::Updates => "업데이트",
+            Page::Repos => "저장소",
         }
     }
 
@@ -219,6 +232,7 @@ impl Panel {
             self.draw_tabs(shared, width, y);
             y += 38.0;
             if self.tab == Kind::App {
+                y = self.draw_news(shared, width, y);
                 y = self.draw_frequent(shared, width, y);
             }
         }
@@ -274,18 +288,34 @@ impl Panel {
         } else {
             (glyph::PACKAGE, "폴더 백업", Action::ShowBackup)
         };
-        let cells = [
+        let mut cells = vec![
             (glyph::ADD, add, Action::Add(self.tab)),
             middle,
             (glyph::GEAR, "설정", Action::ShowSettings),
         ];
-        let each = (width - 24.0) / 3.0;
-        for (index, (icon, text, action)) in cells.into_iter().enumerate() {
-            let x = 8.0 + (each + 4.0) * index as f32;
+        if self.tab == Kind::App {
+            let text = if self.updates.installing() {
+                "설치하는 중"
+            } else {
+                "업데이트"
+            };
+            cells.insert(1, (glyph::UPDATE, text, Action::ShowUpdates));
+        }
+        // 글이 긴 칸이 잘리지 않게 남는 너비만 똑같이 나눈다.
+        let sizes: Vec<f32> = cells
+            .iter()
+            .map(|cell| self.ui.canvas.text_width(cell.1, Font::Body) + 2.0)
+            .collect();
+        let count = cells.len() as f32;
+        let used: f32 = sizes.iter().map(|size| size + 24.0).sum();
+        let spare = (width - 16.0 - (count - 1.0) * 4.0 - used) / count;
+        let mut x = 8.0;
+        for ((icon, text, action), size) in cells.into_iter().zip(sizes) {
+            let each = size + 24.0 + spare;
             self.ui
                 .hot(rect(x, y + 5.0, each, 40.0), 4.0, action, false);
-            let size = self.ui.canvas.text_width(text, Font::Body) + 2.0;
-            let left = x + (each - size - 24.0) / 2.0;
+            let left = x + spare / 2.0;
+            x += each + 4.0;
             let area = rect(left, y + 5.0, 18.0, 40.0);
             self.ui.glyph(icon, Font::Icon, area, ink);
             let area = rect(left + 24.0, y + 5.0, size, 40.0);
@@ -330,6 +360,30 @@ impl Panel {
                 .canvas
                 .text(&count, Font::Small, area, theme.sub, Align::Left);
         }
+    }
+
+    /// 새 버전이 있을 때만 나오는 줄.
+    fn draw_news(&mut self, shared: &Shared, width: f32, y: f32) -> f32 {
+        let count = updates_page::fresh(&shared.state).len();
+        if count == 0 {
+            return y;
+        }
+        let theme = self.ui.theme;
+        let area = rect(12.0, y + 10.0, width - 24.0, 38.0);
+        self.ui.canvas.fill(area, 7.0, theme.card);
+        self.ui.canvas.border(area, 7.0, 1.0, theme.line);
+        self.ui.hot(area, 7.0, Action::ShowUpdates, false);
+        let icon = rect(20.0, area.top, 24.0, 38.0);
+        self.ui.glyph(glyph::UPDATE, Font::Icon, icon, theme.accent);
+        let text = format!("새 버전이 {count}개 있습니다");
+        let place = rect(52.0, area.top, width - 100.0, 38.0);
+        self.ui
+            .canvas
+            .text(&text, Font::Body, place, theme.ink, Align::Left);
+        let icon = rect(width - 40.0, area.top, 20.0, 38.0);
+        self.ui
+            .glyph(glyph::RIGHT, Font::IconSmall, icon, theme.sub);
+        y + 48.0
     }
 
     fn draw_frequent(&mut self, shared: &Shared, width: f32, y: f32) -> f32 {
@@ -488,18 +542,33 @@ impl Panel {
         match self.page {
             Page::Main => Some(&mut self.scroll),
             Page::Import => Some(&mut self.import.scroll),
+            Page::Updates => Some(&mut self.updates.scroll),
+            Page::Repos => Some(&mut self.repos.scroll),
             _ => None,
         }
     }
 
     /// 화살표 키로 목록을 오르내린다. 고른 줄이 보이게 스크롤한다.
     pub fn step(&mut self, delta: isize) {
-        if self.page == Page::Import {
-            self.ui.focus = self.import.step(&self.ui.focus, delta);
-            return;
-        }
-        if self.page != Page::Main {
-            return;
+        match self.page {
+            Page::Main => {}
+            Page::Import => {
+                self.ui.focus = self.import.step(&self.ui.focus, delta);
+                return;
+            }
+            Page::Updates => {
+                let stops = self.updates.stops();
+                let scroll = &mut self.updates.scroll;
+                self.ui.focus = scroll.step(&stops, &self.ui.focus, delta);
+                return;
+            }
+            Page::Repos => {
+                let stops = self.repos.stops();
+                let scroll = &mut self.repos.scroll;
+                self.ui.focus = scroll.step(&stops, &self.ui.focus, delta);
+                return;
+            }
+            _ => return,
         }
         let items: Vec<(f32, f32, Action)> = self
             .rows

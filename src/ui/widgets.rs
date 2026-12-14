@@ -193,6 +193,23 @@ impl Scroll {
         }
     }
 
+    /// 화살표 키로 다음에 고를 자리. 그 자리가 보이게 스크롤한다. 자리는 (위치, 높이, 동작)이다.
+    pub fn step(
+        &mut self,
+        stops: &[(f32, f32, Action)],
+        focus: &Option<Action>,
+        delta: isize,
+    ) -> Option<Action> {
+        let last = stops.len().checked_sub(1)?;
+        let now = stops
+            .iter()
+            .position(|stop| Some(&stop.2) == focus.as_ref());
+        let next = now.map_or(0, |now| now.saturating_add_signed(delta).min(last));
+        let (y, height, action) = &stops[next];
+        self.reveal(*y, *height);
+        Some(action.clone())
+    }
+
     fn thumb(&self) -> Option<Rect> {
         let view = self.view();
         if self.content <= view || view <= 0.0 {
