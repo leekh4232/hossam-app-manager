@@ -22,7 +22,11 @@ use windows::{
             },
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+            EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW,
+            GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
+            PostMessageW, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST,
         },
     },
     core::{BOOL, HSTRING, PCWSTR, PWSTR, w},
@@ -76,6 +80,11 @@ pub fn newer(new: &str, old: &str) -> bool {
 
 /// 서명이 올바르고 서명한 곳이 Microsoft인가.
 pub fn signed_by_microsoft(path: &Path) -> bool {
+    publisher(path).as_deref() == Some("Microsoft Corporation")
+}
+
+/// 서명이 올바르면 서명한 곳의 이름.
+pub fn publisher(path: &Path) -> Option<String> {
     let path = HSTRING::from(path);
     let mut file = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -99,7 +108,7 @@ pub fn signed_by_microsoft(path: &Path) -> bool {
         let signer = valid.then(|| signer(&data)).flatten();
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         WinVerifyTrust(window, &mut action, (&raw mut data).cast());
-        signer.as_deref() == Some("Microsoft Corporation")
+        signer.filter(|name| !name.is_empty())
     }
 }
 
@@ -155,7 +164,8 @@ pub fn running() -> Vec<(u32, PathBuf)> {
         .collect()
 }
 
-fn image(id: u32) -> Option<PathBuf> {
+/// 이 번호의 프로그램이 실행한 exe.
+pub fn image(id: u32) -> Option<PathBuf> {
     let mut buffer = vec![0u16; 1024];
     let mut length = buffer.len() as u32;
     // SAFETY: 버퍼의 크기를 함께 넘기고 핸들은 바로 닫는다.
@@ -167,6 +177,54 @@ fn image(id: u32) -> Option<PathBuf> {
         read.ok()?;
     }
     Some(String::from_utf16_lossy(&buffer[..length as usize]).into())
+}
+
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// 실행 중인 앱의 창을 맨 위로 올린다. 창이 없으면 `false`.
+pub fn raise(is_it: impl Fn(&Path) -> bool) -> bool {
+    let list = running().into_iter();
+    let ids: Vec<u32> = list.filter(|(_, path)| is_it(path)).map(|x| x.0).collect();
+    let mut found = (ids, HWND::default());
+    // SAFETY: found는 EnumWindows가 끝날 때까지 살아 있고, 없어진 창이면 실패만 한다.
+    unsafe {
+        let _ = EnumWindows(Some(find_window), LPARAM(&raw mut found as isize));
+        let window = found.1;
+        if window.is_invalid() {
+            return false;
+        }
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindowAsync(window, SW_RESTORE);
+        }
+        // Windows는 다른 프로그램이 입력 위치를 빼앗지 못하게 막는다. 그때도 창은 맨 위에 보이게 한다.
+        let _ = SetForegroundWindow(window);
+        let top = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        for place in [HWND_TOPMOST, HWND_NOTOPMOST] {
+            if !top {
+                let _ = SetWindowPos(window, Some(place), 0, 0, 0, 0, flags);
+            }
+        }
+    }
+    true
+}
+
+extern "system" fn find_window(window: HWND, found: LPARAM) -> BOOL {
+    // SAFETY: raise()가 넘긴 포인터다.
+    unsafe {
+        let found = &mut *(found.0 as *mut (Vec<u32>, HWND));
+        let mut id = 0;
+        GetWindowThreadProcessId(window, Some(&mut id));
+        let owned = GetWindow(window, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
+        let tool = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        if found.0.contains(&id) && IsWindowVisible(window).as_bool() && !owned && !tool {
+            found.1 = window;
+            return false.into();
+        }
+    }
+    true.into()
 }
 
 /// 창에 닫으라고 알리고 모두 끝날 때까지 기다린다. 저장할 내용이 있으면 그 앱이 사용자에게 묻는다.

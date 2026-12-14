@@ -10,13 +10,14 @@ use hossam_app_manager::{
 use super::{
     app::{Action, Shared, Slot},
     canvas::{Align, Font, rect},
-    surface::Surface,
-    widgets::{self, Choice},
+    surface::{Surface, glyph},
+    widgets::{self, Choice, Scroll},
 };
 
 pub struct SettingsPage {
     pub exe: PathBuf,
     pub login: Registered,
+    pub scroll: Scroll,
 }
 
 impl SettingsPage {
@@ -24,6 +25,7 @@ impl SettingsPage {
         Self {
             exe,
             login: Registered::No,
+            scroll: Scroll::default(),
         }
     }
 
@@ -32,12 +34,15 @@ impl SettingsPage {
         self.login = autostart::registered(&self.exe);
     }
 
-    pub fn draw(&self, ui: &mut Surface, shared: &Shared, width: f32, height: f32) {
+    pub fn draw(&mut self, ui: &mut Surface, shared: &Shared, width: f32, height: f32) {
         let theme = ui.theme;
         let settings = &shared.config.settings;
         widgets::heading(ui, "설정", "바꾸면 바로 저장합니다.", width);
+        let area = rect(0.0, 112.0, width, (height - 57.0 - 112.0).max(0.0));
+        ui.clip(Some(area));
+        let start = area.top - self.scroll.offset;
 
-        widgets::label(ui, "기본 동작", 118.0, width);
+        widgets::label(ui, "기본 동작", start + 6.0, width);
         let elsewhere = self.login == Registered::Elsewhere;
         let items = vec![
             Choice {
@@ -66,7 +71,7 @@ impl SettingsPage {
                 action: Action::ToggleDaily,
             },
         ];
-        let bottom = widgets::choices(ui, width, 144.0, false, items);
+        let bottom = widgets::choices(ui, width, start + 32.0, false, items);
 
         widgets::label(ui, "단축키", bottom + 16.0, width);
         let top = bottom + 42.0;
@@ -106,6 +111,28 @@ impl SettingsPage {
             let area = rect(width - 176.0, y + 15.0, 152.0, 34.0);
             widgets::hotkey_field(ui, shared, area, value, slot);
         }
+
+        widgets::label(ui, "AI", top + 144.0, width);
+        let top = top + 170.0;
+        let card = rect(12.0, top, width - 24.0, 64.0);
+        ui.canvas.fill(card, 8.0, theme.card);
+        ui.hot(card, 8.0, Action::ShowAi, false);
+        ui.canvas.border(card, 8.0, 1.0, theme.line);
+        let text = |dy: f32| rect(26.0, top + dy, width - 90.0, 20.0);
+        ui.canvas
+            .text("AI 제어", Font::Body, text(12.0), theme.ink, Align::Left);
+        let detail = if settings.ai.enabled {
+            "켜져 있습니다. 허용할 일과 기록을 봅니다"
+        } else {
+            "꺼져 있습니다. AI 프로그램을 등록하고 켭니다"
+        };
+        ui.canvas
+            .text(detail, Font::Note, text(32.0), theme.sub, Align::Left);
+        let icon = rect(width - 46.0, top, 20.0, 64.0);
+        ui.glyph(glyph::RIGHT, Font::IconSmall, icon, theme.sub);
+        ui.clip(None);
+        self.scroll.place(area, top + 78.0 - start);
+        self.scroll.draw(ui, width);
 
         let version = format!("버전 {}", env!("CARGO_PKG_VERSION"));
         let buttons = [("데이터 폴더 열기", false, Action::OpenData)];

@@ -5,6 +5,7 @@ use std::{
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
     process::Command,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -81,7 +82,11 @@ pub fn switch(store: &Store, exe: &Path) -> Result<()> {
             fs::copy(data.join(name), work.join(name))?;
         }
     }
-    let _ = fs::remove_file(&old);
+    if fs::remove_file(&old).is_err() && old.exists() {
+        // AI 프로그램이 켜 둔 중계 역할은 예전 exe로 돌고 있어 지울 수 없다. 이름은 바꿀 수 있다.
+        let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        fs::rename(&old, work.join(format!("old-{time}.exe")))?;
+    }
     // 실행 중인 exe도 이름은 바꿀 수 있다.
     install::shift(exe, &old).context("exe의 이름을 바꾸지 못했습니다")?;
     if let Err(error) = install::shift(&new_exe(store), exe) {

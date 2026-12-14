@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use hossam_app_manager::{
     backup::{self, Report},
-    install, model, paths, pstart, selfupdate,
+    install, mcp, model, paths, pstart, selfupdate,
     store::Store,
 };
 
@@ -23,7 +23,10 @@ const PARTIAL: u8 = 3;
 pub fn is_quiet(args: &[String]) -> bool {
     args.iter().any(|arg| {
         let arg = arg.to_ascii_lowercase();
-        matches!(arg.as_str(), "--quiet" | "/y" | "-y" | selfupdate::FLAG)
+        matches!(
+            arg.as_str(),
+            "--quiet" | "/y" | "-y" | "--mcp" | selfupdate::FLAG
+        )
     })
 }
 
@@ -38,7 +41,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     match args.first().map(String::as_str) {
         // --tray는 창을 열지 않고 트레이에서 시작한다.
         None | Some("--tray" | selfupdate::FLAG) => {
-            let Some(only) = ui::SingleInstance::claim()? else {
+            let Some(only) = ui::SingleInstance::claim(args.is_empty())? else {
                 return Ok(ExitCode::SUCCESS);
             };
             let start = match args.first().map(String::as_str) {
@@ -54,12 +57,18 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             }
             // PStart에서 막 옮겼으면 그 앱들은 PStart가 이미 실행했을 수 있다.
             let imported = first_run(&store)?;
-            let auto_run = !imported && start != ui::Start::Updated;
+            let skip = args.iter().any(|arg| arg == "--no-auto-run");
+            let auto_run = !imported && !skip && start != ui::Start::Updated;
             if let Some(version) = ui::run(store, exe.clone(), start, auto_run)? {
                 // 새 버전이 실행 중 표시를 차지할 수 있게 놓아준다.
                 drop(only);
                 replace_self(&Store::new(base), &exe, &version)?;
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        // AI 프로그램이 켜고 stdio로 말한다. 창을 띄우지 않는다.
+        Some("--mcp") => {
+            mcp::run(&store, &exe)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("--backup") => make_backup(base, &exe, &args[1..]),

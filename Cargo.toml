@@ -19,7 +19,8 @@ strip = true
 anyhow = "1.0.105"
 roxmltree = "0.21.3"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+# 다른 프로그램의 설정 파일을 고칠 때 순서를 지킨다.
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
@@ -32,16 +33,20 @@ windows = { version = "0.101.0", features = [
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

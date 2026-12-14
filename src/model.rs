@@ -43,6 +43,41 @@ pub struct Settings {
     pub panel_hotkey: Option<String>,
     pub menu_hotkey: Option<String>,
     pub update_check: UpdateCheck,
+    pub ai: Ai,
+}
+
+/// AI 프로그램이 MCP로 할 수 있는 일.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct Ai {
+    pub enabled: bool,
+    pub list: Permit,
+    pub open: Permit,
+    pub close: Permit,
+    pub update: Permit,
+    /// 새 프로그램을 실행하는 길이 되므로 `Allow`로 적혀 있어도 묻는다.
+    pub edit: Permit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permit {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl Default for Ai {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            list: Permit::Allow,
+            open: Permit::Allow,
+            close: Permit::Ask,
+            update: Permit::Ask,
+            edit: Permit::Ask,
+        }
+    }
 }
 
 /// 새 버전을 언제 확인하는가.
@@ -61,6 +96,7 @@ impl Default for Settings {
             panel_hotkey: Some("Win+Alt+P".into()),
             menu_hotkey: Some("Win+Alt+M".into()),
             update_check: UpdateCheck::default(),
+            ai: Ai::default(),
         }
     }
 }

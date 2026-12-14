@@ -6,6 +6,7 @@ use hossam_app_manager::catalog::{self, Entry, Kind};
 use windows::Win32::Foundation::HWND;
 
 use super::{
+    ai_page::{AiLogPage, AiPage},
     app::{Action, EXE_ICON, Shared},
     backup_page::BackupPage,
     canvas::{Align, Font, Gfx, Rect, rect},
@@ -32,6 +33,8 @@ pub enum Page {
     Import,
     Updates,
     Repos,
+    Ai,
+    AiLog,
 }
 
 pub struct Panel {
@@ -44,6 +47,8 @@ pub struct Panel {
     pub import: ImportPage,
     pub updates: UpdatesPage,
     pub repos: ReposPage,
+    pub ai: AiPage,
+    pub ai_log: AiLogPage,
     pub tab: Kind,
     query: String,
     scroll: Scroll,
@@ -89,6 +94,8 @@ impl Panel {
             import: ImportPage::default(),
             updates,
             repos: ReposPage::default(),
+            ai: AiPage::default(),
+            ai_log: AiLogPage::default(),
             tab: Kind::App,
             query: String::new(),
             scroll: Scroll::default(),
@@ -170,6 +177,8 @@ impl Panel {
             Page::Import => self.import.draw(&mut self.ui, width, height),
             Page::Updates => self.updates.draw(&mut self.ui, shared, width, height),
             Page::Repos => self.repos.draw(&mut self.ui, width, height),
+            Page::Ai => self.ai.draw(&mut self.ui, shared, width, height),
+            Page::AiLog => self.ai_log.draw(&mut self.ui, width, height),
         }
         self.ui.canvas.end()
     }
@@ -183,6 +192,8 @@ impl Panel {
             Page::Import => "가져오기",
             Page::Updates => "업데이트",
             Page::Repos => "저장소",
+            Page::Ai => "AI 제어",
+            Page::AiLog => "AI 요청 기록",
         }
     }
 
@@ -544,7 +555,24 @@ impl Panel {
             Page::Import => Some(&mut self.import.scroll),
             Page::Updates => Some(&mut self.updates.scroll),
             Page::Repos => Some(&mut self.repos.scroll),
+            Page::Settings => Some(&mut self.settings.scroll),
+            Page::Ai => Some(&mut self.ai.scroll),
+            Page::AiLog => Some(&mut self.ai_log.scroll),
             _ => None,
+        }
+    }
+
+    /// Tab 키로 고른 자리가 스크롤에 가려져 있으면 보이게 한다.
+    pub fn reveal_focus(&mut self) {
+        if !matches!(self.page, Page::Settings | Page::Ai) {
+            return;
+        }
+        let mut hits = self.ui.hits.iter();
+        let hit = hits.find(|hit| Some(&hit.action) == self.ui.focus.as_ref());
+        let full = hit.filter(|hit| hit.full != hit.area).map(|hit| hit.full);
+        if let (Some(full), Some(scroll)) = (full, self.scroll()) {
+            let top = full.top - scroll.area.top + scroll.offset;
+            scroll.reveal(top - 8.0, full.bottom - full.top + 16.0);
         }
     }
 
@@ -566,6 +594,11 @@ impl Panel {
                 let stops = self.repos.stops();
                 let scroll = &mut self.repos.scroll;
                 self.ui.focus = scroll.step(&stops, &self.ui.focus, delta);
+                return;
+            }
+            Page::AiLog => {
+                let offset = self.ai_log.scroll.offset;
+                self.ai_log.scroll.set(offset + 60.0 * delta as f32);
                 return;
             }
             _ => return,

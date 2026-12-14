@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 use crate::{
-    exe,
+    exe::{self, same_path},
     model::{Installed, Release, Source},
     net,
     store::{BACKUP_DIR, Store},
@@ -117,10 +117,6 @@ pub fn blocks(target: &Target, running: &Path) -> bool {
 
 pub fn busy(target: &Target) -> bool {
     exe::running().iter().any(|(_, path)| blocks(target, path))
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 pub fn install(

@@ -63,12 +63,12 @@ pub fn tick() {
 }
 
 impl App {
-    fn check(&mut self, quiet: bool) {
+    pub fn check(&mut self, quiet: bool) {
         let notifier = self.notifier.clone();
         self.panel.updates.check(&self.shared, quiet, notifier);
     }
 
-    fn install(&mut self, ids: &[String], close: bool) {
+    pub fn install(&mut self, ids: &[String], close: bool) {
         let notifier = self.notifier.clone();
         let page = &mut self.panel.updates;
         page.install(&self.shared, ids, close, notifier);

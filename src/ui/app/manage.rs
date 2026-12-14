@@ -88,6 +88,7 @@ impl App {
             // 그림판이 옛 아이콘을 id로 기억하고 있다.
             self.panel.ui.canvas.release();
             self.menu.ui.canvas.release();
+            self.ask.ui.canvas.release();
             self.load_icons(&changed, Vec::new());
         }
         // 파일이나 출처를 바꾼 앱에 전에 찾은 버전을 설치하지 않는다.
@@ -112,6 +113,7 @@ impl App {
         self.shared.icons.remove(id);
         self.panel.ui.canvas.release();
         self.menu.ui.canvas.release();
+        self.ask.ui.canvas.release();
         let entry = self.shared.list.iter().find(|entry| entry.id == id);
         let entry: Vec<Entry> = entry.cloned().into_iter().collect();
         self.load_icons(&entry, Vec::new());
@@ -264,15 +266,19 @@ pub fn delete(id: &str) {
         Ok(())
     }));
     if done.is_some() {
-        // 나중에 같은 이름으로 추가한 항목이 옛 기록을 이어받지 않게 한다.
-        let saved = with(|app| {
-            app.panel.ui.focus = None;
-            app.shared.state.apps.remove(id);
-            app.store.save_state(&app.shared.state)
-        });
-        saved.and_then(report);
-        updates::forget(id);
+        with(|app| app.panel.ui.focus = None);
+        report(forget(id));
     }
+}
+
+/// 나중에 같은 이름으로 추가한 항목이 옛 기록을 이어받지 않게 한다.
+pub fn forget(id: &str) -> Result<()> {
+    updates::forget(id);
+    let saved = with(|app| {
+        app.shared.state.apps.remove(id);
+        app.store.save_state(&app.shared.state)
+    });
+    saved.unwrap_or(Ok(()))
 }
 
 pub fn shift(id: &str, delta: isize) {

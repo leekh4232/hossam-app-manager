@@ -20,6 +20,7 @@ pub struct Theme {
     /// 강조색 위에 쓰는 글자색.
     pub on_accent: Color,
     pub warn: Color,
+    pub good: Color,
 }
 
 impl Theme {
@@ -57,6 +58,7 @@ impl Theme {
             accent: rgb(0x005fb8),
             on_accent: rgb(0xffffff),
             warn: rgb(0x8a5000),
+            good: rgb(0x0f6b0f),
         }
     }
 
@@ -72,6 +74,7 @@ impl Theme {
             accent: rgb(0x60cdff),
             on_accent: rgb(0x00243a),
             warn: rgb(0xfcd34d),
+            good: rgb(0x6ccb5f),
         }
     }
 }

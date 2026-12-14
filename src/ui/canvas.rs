@@ -25,8 +25,8 @@ use windows::{
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory,
-                IDWriteFactory, IDWriteTextFormat,
+                DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
+                DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         },
@@ -75,6 +75,8 @@ pub enum Font {
     Icon,
     IconSmall,
     IconLarge,
+    /// 경로나 실행 인자처럼 글자 하나하나를 구분해야 하는 글.
+    Code,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -102,6 +104,7 @@ impl Gfx {
             // 앞의 글꼴은 Windows 11에만 있다.
             let text_font = pick(&dwrite, &["Segoe UI Variable Text", "Segoe UI"])?;
             let icon_font = pick(&dwrite, &["Segoe Fluent Icons", "Segoe MDL2 Assets"])?;
+            let code_font = pick(&dwrite, &["Cascadia Mono", "Consolas"])?;
             let normal = DWRITE_FONT_WEIGHT_NORMAL;
             let bold = DWRITE_FONT_WEIGHT_SEMI_BOLD;
             // Font의 순서와 같아야 한다.
@@ -115,6 +118,7 @@ impl Gfx {
                 (&icon_font, normal, 16.0),
                 (&icon_font, normal, 10.0),
                 (&icon_font, normal, 20.0),
+                (&code_font, normal, 13.0),
             ]
             .into_iter()
             .map(|(family, weight, size)| format(&dwrite, family, weight, size))
@@ -324,7 +328,7 @@ impl Canvas {
 
     /// 자리 안에서 줄을 바꾸고 세로로 가운데에 놓는 작은 글.
     pub fn note(&self, text: &str, area: Rect, color: Color) {
-        let height = self.text_height(text, area.right - area.left);
+        let height = self.height(text, Font::Note, area.right - area.left);
         let top = area.top + ((area.bottom - area.top - height) / 2.0).max(0.0);
         self.paragraph(text, Font::Note, Rect { top, ..area }, color);
     }
@@ -357,7 +361,7 @@ impl Canvas {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             });
             let _ = format.SetWordWrapping(if wrap {
-                DWRITE_WORD_WRAPPING_WRAP
+                DWRITE_WORD_WRAPPING_EMERGENCY_BREAK
             } else {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
@@ -376,8 +380,9 @@ impl Canvas {
         self.measure(text, font, 4096.0, false).width.ceil()
     }
 
-    fn text_height(&self, text: &str, width: f32) -> f32 {
-        self.measure(text, Font::Note, width, true).height
+    /// `paragraph`로 그렸을 때의 높이.
+    pub fn height(&self, text: &str, font: Font, width: f32) -> f32 {
+        self.measure(text, font, width, true).height.ceil()
     }
 
     fn measure(&self, text: &str, font: Font, width: f32, wrap: bool) -> DWRITE_TEXT_METRICS {
@@ -389,10 +394,11 @@ impl Canvas {
                 &text,
                 &self.gfx.formats[font as usize],
                 width,
-                100.0,
+                // 이보다 길면 끝이 …으로 잘린 높이가 나온다.
+                100_000.0,
             ) {
                 let _ = layout.SetWordWrapping(if wrap {
-                    DWRITE_WORD_WRAPPING_WRAP
+                    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK
                 } else {
                     DWRITE_WORD_WRAPPING_NO_WRAP
                 });

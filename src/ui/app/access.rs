@@ -11,7 +11,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use hossam_app_manager::{
     autostart::Registered,
     catalog::Kind,
-    model::{Browser, OpenWith, UpdateCheck},
+    model::{Browser, OpenWith, Permit, UpdateCheck},
     sync::Mode,
 };
 use windows::{
@@ -82,9 +82,12 @@ pub fn focus_changed(window: HWND) {
 
 /// 화면에만 나타나는 소식을 소리로도 알린다.
 pub fn announce(text: &str) {
-    let Some((window, ..)) = handles() else {
-        return;
-    };
+    if let Some((window, ..)) = handles() {
+        announce_on(window, text);
+    }
+}
+
+pub fn announce_on(window: HWND, text: &str) {
     // SAFETY: 이 스레드의 창이고 문자열은 호출이 끝날 때까지 살아 있다.
     unsafe {
         if text.is_empty() || !UiaClientsAreListening().as_bool() {
@@ -321,6 +324,30 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
         Action::SyncRepo(_, Mode::Pull) => button("받기만"),
         Action::StopSync => button("동기화 중지"),
         Action::OpenRepoPage(_) => button("웹 페이지 열기"),
+        Action::Answer(true) => button(app.ask.ask.as_ref().map_or("", |ask| ask.yes)),
+        Action::Answer(false) => button("거부"),
+        Action::DismissAsk => button("거부하고 닫기"),
+        Action::Remember => {
+            let ask = app.ask.ask.as_ref();
+            let (text, on) = ask.and_then(|x| x.remember.clone()).unwrap_or_default();
+            (text, Role::Check(on))
+        }
+        Action::ShowAi => button("AI 제어"),
+        Action::ToggleAi => ("AI 제어 켜기".into(), Role::Check(settings.ai.enabled)),
+        Action::Permit(task, permit) => {
+            let text = match permit {
+                Permit::Allow => "허용",
+                Permit::Ask => "묻기",
+                Permit::Deny => "거부",
+            };
+            let on = task.permit(&settings.ai) == *permit;
+            chosen(format!("{} {text}", task.title()), on)
+        }
+        Action::ConnectAi(client) => (format!("{}에 등록", client.title()), Role::Button),
+        Action::DisconnectAi(client) => (format!("{}에서 해제", client.title()), Role::Button),
+        Action::CopyAiConfig => button("그 밖의 AI 프로그램, 설정 복사"),
+        Action::ShowAiLog => button("AI 요청 기록 보기"),
+        Action::ClearAiLog => button("기록 지우기"),
         Action::Add(kind) => button(match kind {
             Kind::App => "앱 추가",
             Kind::Folder => "폴더 추가",
@@ -433,6 +460,10 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
         let name = with(|app| {
             if self.hwnd() == app.menu.ui.hwnd {
                 "Hossam App Manager 메뉴".to_string()
+            } else if self.hwnd() == app.ask.ui.hwnd {
+                let ask = app.ask.ask.as_ref();
+                let text = ask.map(|ask| format!("AI 요청, {}, {}", ask.title, ask.note));
+                text.unwrap_or_default()
             } else if app.panel.page == Page::Main {
                 app.panel.title().into()
             } else {

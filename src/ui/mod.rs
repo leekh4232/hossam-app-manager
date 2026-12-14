@@ -1,6 +1,8 @@
 //! 주 창, 트레이 아이콘, 트레이 메뉴.
 
+mod ai_page;
 mod app;
+mod ask_window;
 mod backup_page;
 mod canvas;
 mod form_page;

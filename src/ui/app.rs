@@ -5,6 +5,7 @@
 //! 그런 함수를 부르지 않고, 빌림이 끝난 뒤 `perform`에서 부른다.
 
 mod access;
+mod ai;
 mod manage;
 mod updates;
 
@@ -19,13 +20,15 @@ use std::{
 
 use anyhow::{Context, Result};
 use hossam_app_manager::{
+    ai::Task,
     backup::Report,
     catalog::{self, Entry, Kind},
+    connect::{Client, State as Link},
     edit::Draft,
     exe,
     hotkey::Command,
     launch,
-    model::{Browser, Config, Installed, OpenWith, State},
+    model::{Browser, Config, Installed, OpenWith, Permit, State},
     paths, selfupdate,
     store::Store,
     sync::Mode,
@@ -79,6 +82,7 @@ use windows::{
 };
 
 use super::{
+    ask_window::AskWindow,
     backup_page::BackupPage,
     canvas::{Gfx, scale},
     icons::{self, Pixels},
@@ -99,6 +103,7 @@ pub const EXE_ICON: &str = selfupdate::ID;
 
 const PANEL_CLASS: PCWSTR = w!("HossamAppManager.Panel");
 const MENU_CLASS: PCWSTR = w!("HossamAppManager.Menu");
+const ASK_CLASS: PCWSTR = w!("HossamAppManager.Ask");
 const PANEL_STYLE: WINDOW_STYLE = WINDOW_STYLE(
     WS_POPUP.0
         | WS_CAPTION.0
@@ -193,6 +198,20 @@ pub enum Action {
     StopSync,
     OpenRepo(usize, OpenWith),
     OpenRepoPage(usize),
+    /// AI의 요청을 허용하거나 거부한다.
+    Answer(bool),
+    /// 창을 닫아 거부한다.
+    DismissAsk,
+    /// 이 AI 프로그램을 끌 때까지 묻지 않는다.
+    Remember,
+    ShowAi,
+    ToggleAi,
+    Permit(Task, Permit),
+    ConnectAi(Client),
+    DisconnectAi(Client),
+    CopyAiConfig,
+    ShowAiLog,
+    ClearAiLog,
 }
 
 /// 단축키를 정할 수 있는 자리.
@@ -227,6 +246,14 @@ pub enum Event {
     /// 저장소를 다 읽었으니 동기화할지 묻는다.
     AskSync(usize),
     SyncDone,
+    /// AI의 요청이 왔다.
+    Ask(Box<ai::Arrival>),
+    /// AI가 답을 기다리지 않고 끊었다.
+    AskGone(u64),
+    AiDone(Box<ai::Job>, ai::Done),
+    AiLinks(Vec<(Client, Link)>),
+    /// 등록(`true`)이나 해제를 마쳤다.
+    AiConnected(Client, bool, Result<()>),
     /// 화면 읽기 프로그램에서 누른 동작.
     Press(Action),
 }
@@ -272,6 +299,8 @@ struct App {
     shared: Shared,
     panel: Panel,
     menu: Menu,
+    ask: AskWindow,
+    ai: ai::Ai,
     edits: [HWND; EDITS],
     edit_font: HFONT,
     edit_brush: HBRUSH,
@@ -299,8 +328,8 @@ fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 pub struct SingleInstance(HANDLE);
 
 impl SingleInstance {
-    /// 이미 실행 중이면 그쪽 창을 열고 `None`을 돌려준다.
-    pub fn claim() -> Result<Option<Self>> {
+    /// 이미 실행 중이면 `None`을 돌려준다. `show`면 그쪽 창을 연다.
+    pub fn claim(show: bool) -> Result<Option<Self>> {
         // SAFETY: 이름은 정적 문자열이고, 핸들은 Drop에서 닫는다.
         unsafe {
             let mutex = CreateMutexW(None, false, w!(r"Local\HossamAppManager"))?;
@@ -308,7 +337,7 @@ impl SingleInstance {
             if GetLastError() != ERROR_ALREADY_EXISTS {
                 return Ok(Some(only));
             }
-            if let Ok(window) = FindWindowW(PANEL_CLASS, None) {
+            if show && let Ok(window) = FindWindowW(PANEL_CLASS, None) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = PostMessageW(Some(window), WM_SHOW, WPARAM(0), LPARAM(0));
             }
@@ -382,6 +411,21 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
             Some(instance),
             None,
         )?;
+        // 포커스를 빼앗지 않고 뜨므로 작업 표시줄과 Alt+Tab으로 찾아갈 수 있게 한다.
+        let ask = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_APPWINDOW,
+            ASK_CLASS,
+            w!("AI 요청"),
+            WS_POPUP | WS_SYSMENU,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
         let mut edits = [HWND::default(); EDITS];
         for (index, edit) in edits.iter_mut().enumerate() {
             *edit = CreateWindowExW(
@@ -403,12 +447,14 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
         DragAcceptFiles(panel, true);
         let corner = DWMWCP_ROUND;
         // Windows 10에는 없는 설정이라 실패해도 된다.
-        let _ = DwmSetWindowAttribute(
-            menu,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corner).cast(),
-            size_of_val(&corner) as u32,
-        );
+        for window in [menu, ask] {
+            let _ = DwmSetWindowAttribute(
+                window,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                size_of_val(&corner) as u32,
+            );
+        }
 
         let side = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
         let icon = LoadImageW(
@@ -446,7 +492,9 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
                 SettingsPage::new(exe.clone()),
                 updates,
             ),
-            menu: Menu::new(gfx, menu, theme),
+            menu: Menu::new(Rc::clone(&gfx), menu, theme),
+            ask: AskWindow::new(gfx, ask, theme),
+            ai: ai::Ai::default(),
             store,
             edits,
             edit_font: HFONT::default(),
@@ -476,6 +524,7 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
             manage::auto_run();
         }
         updates::start_timer();
+        ai::start_server();
         if start == Start::Updated {
             selfupdate::ready();
             let title = concat!("버전 ", env!("CARGO_PKG_VERSION"), "로 바꿨습니다");
@@ -490,17 +539,21 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
 }
 
 unsafe fn register(instance: HINSTANCE) -> Result<()> {
-    for class_name in [PANEL_CLASS, MENU_CLASS] {
+    for class_name in [PANEL_CLASS, MENU_CLASS, ASK_CLASS] {
         // SAFETY: 이름은 정적 문자열이다.
         unsafe {
             let class = WNDCLASSW {
                 style: CS_DBLCLKS
-                    | if class_name == MENU_CLASS {
-                        CS_DROPSHADOW
-                    } else {
+                    | if class_name == PANEL_CLASS {
                         WNDCLASS_STYLES(0)
+                    } else {
+                        CS_DROPSHADOW
                     },
-                lpfnWndProc: Some(window_proc),
+                lpfnWndProc: Some(if class_name == ASK_CLASS {
+                    ai::ask_proc
+                } else {
+                    window_proc
+                }),
                 hInstance: instance,
                 hIcon: LoadIconW(Some(instance), ICON_ID)?,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -569,6 +622,8 @@ impl App {
     fn surface(&mut self, hwnd: HWND) -> &mut Surface {
         if hwnd == self.menu.ui.hwnd {
             &mut self.menu.ui
+        } else if hwnd == self.ask.ui.hwnd {
+            &mut self.ask.ui
         } else {
             &mut self.panel.ui
         }
@@ -682,10 +737,14 @@ fn perform(action: Action) {
             });
             sync_edits();
         }
-        Action::Back => {
-            with(|app| app.panel.open(Page::Main));
-            sync_edits();
-        }
+        Action::Back => match page {
+            Page::Ai => manage::show_settings(),
+            Page::AiLog => ai::show(),
+            _ => {
+                with(|app| app.panel.open(Page::Main));
+                sync_edits();
+            }
+        },
         Action::PickOutput => {
             let now = with(|app| {
                 let page = &app.panel.backup;
@@ -784,6 +843,17 @@ fn perform(action: Action) {
         Action::Repo(index) => updates::open_repo(index, OpenWith::VsCode),
         Action::OpenRepo(index, way) => updates::open_repo(index, way),
         Action::OpenRepoPage(index) => updates::open_repo_page(index),
+        Action::Answer(yes) => ai::answer(yes),
+        Action::DismissAsk => ai::answer(false),
+        Action::Remember => ai::toggle_remember(),
+        Action::ShowAi => ai::show(),
+        Action::ToggleAi => ai::toggle(),
+        Action::Permit(task, permit) => ai::set_permit(task, permit),
+        Action::ConnectAi(client) => ai::connect(client, true),
+        Action::DisconnectAi(client) => ai::connect(client, false),
+        Action::CopyAiConfig => ai::copy_config(panel),
+        Action::ShowAiLog => ai::show_log(),
+        Action::ClearAiLog => ai::clear_log(),
     }
     redraw(panel);
     redraw(edit);
@@ -815,13 +885,17 @@ fn open(id: &str, admin: bool) {
     if !updates::open_repos(id) && report(launch::open(&base, &config, id, admin)) != Some(true) {
         return;
     }
-    let saved = with(|app| {
+    record_open(id).and_then(report);
+}
+
+/// 실행 횟수를 늘린다.
+fn record_open(id: &str) -> Option<Result<()>> {
+    with(|app| {
         app.shared.state.record(id, launch::now());
         // 방금 실행했으니 대상은 있다.
         app.shared.missing.remove(id);
         app.store.save_state(&app.shared.state)
-    });
-    saved.and_then(report);
+    })
 }
 
 fn copy(owner: HWND, text: &str) -> Result<()> {
@@ -897,7 +971,8 @@ fn hide_panel() {
     with(|app| {
         if let Ok(gfx) = Gfx::new() {
             app.panel.ui.canvas.replace_gfx(Rc::clone(&gfx));
-            app.menu.ui.canvas.replace_gfx(gfx);
+            app.menu.ui.canvas.replace_gfx(Rc::clone(&gfx));
+            app.ask.ui.canvas.replace_gfx(gfx);
         }
     });
 }
@@ -1122,20 +1197,21 @@ fn apply_theme() {
     let Some((panel, menu, _)) = handles() else {
         return;
     };
-    let edits = with(|app| app.edits).unwrap_or_default();
+    let (edits, ask) = with(|app| (app.edits, app.ask.ui.hwnd)).unwrap_or_default();
     // SAFETY: 이 스레드의 창이다. 어두운 모드 표시는 Windows 10 일부에서 실패해도 된다.
     unsafe {
         let brush = CreateSolidBrush(gdi_color(theme.card));
         let old = with(|app| {
             app.panel.ui.theme = theme;
             app.menu.ui.theme = theme;
+            app.ask.ui.theme = theme;
             std::mem::replace(&mut app.edit_brush, brush)
         });
         if let Some(old) = old {
             let _ = DeleteObject(old.into());
         }
         let dark = windows::core::BOOL::from(theme.dark);
-        for window in [panel, menu] {
+        for window in [panel, menu, ask] {
             let _ = DwmSetWindowAttribute(
                 window,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -1390,6 +1466,7 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
                 if app.panel.ui.focus.is_none() && page != Some(Page::Main) {
                     app.panel.ui.tab(back);
                 }
+                app.panel.reveal_focus();
             });
             manage::apply_focus();
             None
@@ -1737,19 +1814,32 @@ extern "system" fn window_proc(
                         Event::BackupDone(result) => backup_done(result),
                         Event::AutoRun(results) => manage::auto_run_done(results),
                         Event::Checked(id, result) => updates::checked(id, result),
-                        Event::CheckDone => updates::check_done(),
+                        Event::CheckDone => {
+                            updates::check_done();
+                            ai::check_done();
+                        }
                         Event::Installed(id, outcome) => updates::installed(id, outcome),
                         Event::Reverted(id, result) => updates::reverted(id, result),
-                        Event::InstallDone(ready) => updates::install_done(ready),
+                        Event::InstallDone(ready) => {
+                            updates::install_done(ready);
+                            ai::install_done();
+                        }
                         Event::AskSync(round) => updates::ask_sync(round),
                         Event::SyncDone => updates::sync_done(),
+                        Event::Ask(arrival) => ai::arrived(*arrival),
+                        Event::AskGone(ticket) => ai::gone(ticket),
+                        Event::AiDone(job, done) => ai::finish(*job, done),
+                        Event::AiLinks(list) => ai::links(list),
+                        Event::AiConnected(client, add, result) => {
+                            ai::connected(client, add, result);
+                        }
                         Event::Press(action) => perform(action),
                         _ => {}
                     }
                 }
                 redraw(window);
-                if let Some((_, menu, _)) = handles() {
-                    redraw(menu);
+                for window in with(|app| [app.menu.ui.hwnd, app.ask.ui.hwnd]).unwrap_or_default() {
+                    redraw(window);
                 }
                 LRESULT(0)
             }

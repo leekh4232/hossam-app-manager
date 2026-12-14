@@ -39,11 +39,14 @@ pub mod glyph {
     pub const LIST: &str = "\u{e8fd}";
     pub const CODE: &str = "\u{e943}";
     pub const TERMINAL: &str = "\u{e756}";
+    pub const ROBOT: &str = "\u{e99a}";
     pub const SHIELD: &str = "\u{ea18}";
 }
 
 pub struct Hit {
     pub area: Rect,
+    /// 스크롤에 가려진 부분까지의 자리.
+    pub full: Rect,
     pub action: Action,
     /// 목록의 줄. Tab 키로는 목록 전체를 한 자리로 센다.
     pub row: bool,
@@ -142,6 +145,7 @@ impl Surface {
         }
         self.hits.push(Hit {
             area: visible,
+            full: area,
             action,
             row,
         });
