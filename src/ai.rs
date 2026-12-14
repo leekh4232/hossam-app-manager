@@ -85,7 +85,7 @@ impl Task {
             Self::List => "앱, 버전, 실행 중인지",
             Self::Open => "등록된 앱, 폴더, 사이트",
             Self::Close => "창에 닫으라고 알림",
-            Self::Update => "설치와 되돌리기",
+            Self::Update => "새 버전 설치",
             Self::Edit => "추가, 편집, 삭제",
         }
     }
@@ -121,7 +121,6 @@ pub enum Request {
     Check,
     /// 비어 있으면 새 버전이 있는 모든 앱.
     Update(Vec<String>),
-    Revert(String),
     Add(Fields),
     Edit(String, Fields),
     Remove(String),
@@ -195,7 +194,6 @@ impl Request {
                 Self::Check
             }
             "update_apps" => Self::Update(read::<Ids>(arguments)?.ids),
-            "revert_app" => Self::Revert(read::<Id>(arguments)?.id),
             "add_item" => {
                 let fields: Fields = read(arguments)?;
                 if !fields.id.is_empty() {
@@ -238,7 +236,7 @@ impl Request {
             Self::List(_) | Self::Check => Task::List,
             Self::Open(_) | Self::Focus(_) => Task::Open,
             Self::Close(_) => Task::Close,
-            Self::Update(_) | Self::Revert(_) => Task::Update,
+            Self::Update(_) => Task::Update,
             Self::Add(_) | Self::Edit(..) | Self::Remove(_) => Task::Edit,
         }
     }
@@ -420,13 +418,6 @@ pub fn tools() -> Value {
                 &[],
             ),
             [false, true, true, true],
-        ),
-        (
-            "revert_app",
-            "되돌리기",
-            "마지막 업데이트 전의 버전으로 되돌린다.",
-            id(),
-            [false, true, false, false],
         ),
         (
             "add_item",

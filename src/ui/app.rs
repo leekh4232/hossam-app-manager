@@ -29,7 +29,7 @@ use hossam_app_manager::{
     exe,
     hotkey::Command,
     launch,
-    model::{Browser, Config, Installed, OpenWith, Permit, State},
+    model::{Browser, Config, OpenWith, Permit, State},
     paths, selfupdate,
     store::Store,
     sync::Mode,
@@ -191,7 +191,6 @@ pub enum Action {
     StartUpdate,
     StopUpdate,
     CloseAndUpdate(String),
-    Revert(String),
     /// 앱의 공식 페이지.
     OpenPage(String),
     ShowRepos(String),
@@ -246,7 +245,6 @@ pub enum Event {
     /// 앱의 id와 받은 크기, 전체 크기.
     Installing(String, u64, u64),
     Installed(String, Outcome),
-    Reverted(String, Result<(PathBuf, Option<Installed>), String>),
     /// 다시 시작해서 바꿀 이 프로그램의 새 버전.
     InstallDone(Option<String>),
     Repos(usize, News),
@@ -873,7 +871,6 @@ fn perform(action: Action) {
             with(|app| app.panel.updates.stop());
         }
         Action::CloseAndUpdate(id) => updates::close_and_update(&id),
-        Action::Revert(id) => updates::revert(&id),
         Action::OpenPage(id) => updates::open_page(&id),
         Action::ShowRepos(id) => updates::show_repos(&id),
         Action::Fetch => updates::load(Load::Fetch),
@@ -1887,7 +1884,6 @@ extern "system" fn window_proc(
                             ai::check_done();
                         }
                         Event::Installed(id, outcome) => updates::installed(id, outcome),
-                        Event::Reverted(id, result) => updates::reverted(id, result),
                         Event::InstallDone(ready) => {
                             updates::install_done(ready);
                             ai::install_done();

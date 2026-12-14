@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use hossam_app_manager::{
     catalog::Kind,
-    edit, git, install, launch,
+    edit, git, launch,
     model::{self, OpenWith, UpdateCheck},
     paths, selfupdate,
     sync::{self, Mode},
@@ -129,21 +129,6 @@ pub fn close_and_update(id: &str) {
          닫히지 않으면 업데이트하지 않습니다."
     )) {
         with(|app| app.install(&[id.into()], true));
-    }
-}
-
-pub fn revert(id: &str) {
-    if backing_up() {
-        return;
-    }
-    let Some(name) = name(id) else { return };
-    if dialog::confirm(&format!(
-        "{name}을(를) 업데이트하기 전의 버전으로 되돌릴까요?"
-    )) {
-        with(|app| {
-            let notifier = app.notifier.clone();
-            app.panel.updates.revert(&app.shared, id, notifier);
-        });
     }
 }
 
@@ -316,45 +301,6 @@ fn moved(id: &str, exe: &Path) {
     }));
 }
 
-pub fn reverted(id: String, result: Result<(PathBuf, Option<model::Installed>), String>) {
-    let text = match result {
-        Err(text) => (text, true),
-        Ok((exe, before)) => {
-            let saved = with(|app| {
-                let target = app
-                    .shared
-                    .list
-                    .iter()
-                    .find(|entry| entry.id == id)
-                    .map(|entry| paths::resolve(app.store.base(), &entry.target));
-                let record = app.shared.state.apps.entry(id.clone()).or_default();
-                let now = std::mem::replace(&mut record.installed, before);
-                record.skipped = now.map(|now| now.version).unwrap_or_default();
-                // 바꾸기 전의 버전은 다시 확인할 때 알 수 있다.
-                app.panel.updates.checks.remove(&id);
-                app.reload_icon(&id);
-                let saved = app.store.save_state(&app.shared.state);
-                // 등록한 파일과 업데이트한 파일이 다른 앱(HFS)은 경로를 바꾸지 않는다.
-                let renamed = target.is_some_and(|target| target != exe && !target.exists());
-                (saved, renamed)
-            });
-            if let Some((saved, renamed)) = saved {
-                report(saved);
-                if renamed {
-                    moved(&id, &exe);
-                }
-            }
-            ("이전 버전으로 되돌렸습니다".into(), false)
-        }
-    };
-    let note = Note {
-        text: text.0,
-        warn: text.1,
-        busy: false,
-    };
-    with(|app| app.panel.updates.notes.insert(id, note));
-}
-
 /// 다시 시작하면 잃거나 끊기는 일을 하고 있다.
 fn busy(app: &App) -> bool {
     app.panel.page == Page::Form
@@ -515,6 +461,5 @@ pub fn forget(id: &str) {
     with(|app| {
         app.forget_gone();
         app.panel.updates.notes.remove(id);
-        install::forget(&app.store, id);
     });
 }

@@ -296,10 +296,6 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
             let on = page.is_picked(&app.shared.state, id);
             (page.describe(id), Role::Check(on))
         }
-        Action::Revert(id) => {
-            let text = app.panel.updates.describe(id);
-            (format!("되돌리기, {text}"), Role::Button)
-        }
         Action::CloseAndUpdate(id) => {
             let text = app.panel.updates.describe(id);
             (format!("닫고 업데이트, {text}"), Role::Button)

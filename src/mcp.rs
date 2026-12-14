@@ -362,7 +362,7 @@ mod tests {
         );
         assert_eq!(found["1"]["result"]["supportedVersions"], json!([LATEST]));
         assert_eq!(found["2"]["result"]["resultType"], "complete");
-        assert_eq!(found["2"]["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(found["2"]["result"]["tools"].as_array().unwrap().len(), 9);
         let text = &found["3"]["result"]["content"][0]["text"];
         assert_eq!(text, "Claude Code list_items");
         assert_eq!(found["4"]["error"]["code"], -32602);

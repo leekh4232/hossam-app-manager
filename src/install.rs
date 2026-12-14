@@ -1,7 +1,6 @@
-//! 새 버전을 받아 확인하고 바꿔 끼운다. 바꾼 파일은 되돌릴 수 있게 한 벌 남긴다.
+//! 새 버전을 받아 확인하고 바꿔 끼운다. 옛 파일은 다 바꿀 때까지만 남겨 둔다.
 
 use std::{
-    collections::HashSet,
     fs, io,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -43,7 +42,7 @@ pub struct Done {
     pub installed: Installed,
 }
 
-/// 파일을 바꾸기 전에 적어 두는 기록. 도중에 꺼져도, 나중에 되돌릴 때도 이것을 본다.
+/// 파일을 바꾸기 전에 적어 두는 기록. 도중에 꺼지면 이것을 보고 처음 상태로 돌린다.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Undo {
@@ -55,44 +54,36 @@ struct Undo {
     placed: Vec<PathBuf>,
     /// 옮겨 두는 것.
     moved: Vec<PathBuf>,
-    installed: Option<Installed>,
-    /// 이름이 바뀌기 전의 exe.
-    exe: PathBuf,
 }
 
-fn kept_all(store: &Store) -> PathBuf {
+fn working_all(store: &Store) -> PathBuf {
     store.data_dir().join(BACKUP_DIR).join("apps")
-}
-
-fn kept(store: &Store, id: &str) -> PathBuf {
-    kept_all(store).join(id)
 }
 
 /// 바꾸는 동안 옛 파일을 두는 곳. id에는 점이 들어가지 않아 이름이 겹치지 않는다.
 fn working(store: &Store, id: &str) -> PathBuf {
-    kept_all(store).join(format!("{id}.working"))
+    working_all(store).join(format!("{id}.working"))
 }
 
-/// 도중에 끊긴 작업을 처음 상태로 돌린다. 프로그램을 켤 때 한 번 부른다.
+/// 도중에 끊긴 작업을 처음 상태로 돌리고, 남은 옛 파일을 지운다. 프로그램을 켤 때 한 번 부른다.
+/// 0.1.4까지는 앱마다 이전 버전을 여기에 보관했다.
 pub fn recover_all(store: &Store) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(kept_all(store)) else {
+    let Ok(entries) = fs::read_dir(working_all(store)) else {
         return Vec::new();
     };
     entries
         .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|x| x == "working"))
-        .filter_map(|entry| recover(&entry.path()).err())
-        .map(|error| format!("{error:#}"))
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x == "working")
+                && let Err(error) = recover(&path)
+            {
+                return Some(format!("{error:#}"));
+            }
+            let _ = clear(&path);
+            None
+        })
         .collect()
-}
-
-pub fn can_revert(store: &Store, id: &str) -> bool {
-    kept(store, id).join(UNDO).is_file()
-}
-
-/// 목록에서 지운 앱의 이전 버전을 버린다.
-pub fn forget(store: &Store, id: &str) {
-    let _ = clear(&kept(store, id));
 }
 
 /// VS Code는 버전마다 이름이 다른 폴더를 쓴다. 덮어쓰기만 하면 옛 폴더가 쌓이므로 통째로 바꾼다.
@@ -124,7 +115,6 @@ pub fn install(
     store: &Store,
     target: &Target,
     release: &Release,
-    before: Option<&Installed>,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Done> {
     if busy(target) {
@@ -152,7 +142,7 @@ pub fn install(
         if busy(target) {
             return Err(Busy.into());
         }
-        put(store, target, release, before, &package)
+        put(store, target, release, &package)
     })();
     let _ = clear(&work);
     result
@@ -291,13 +281,7 @@ fn children(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(entries.into_iter().map(|x| x.file_name().into()).collect())
 }
 
-fn put(
-    store: &Store,
-    target: &Target,
-    release: &Release,
-    before: Option<&Installed>,
-    package: &Package,
-) -> Result<Done> {
+fn put(store: &Store, target: &Target, release: &Release, package: &Package) -> Result<Done> {
     let dir = target.exe.parent().context("폴더가 없습니다")?;
     let own = PathBuf::from(target.exe.file_name().context("파일 이름이 없습니다")?);
     if package.items.len() > 1 && same_path(dir, store.base()) {
@@ -328,16 +312,14 @@ fn put(
             from: package.dir.clone(),
             placed,
             moved,
-            installed: before.cloned(),
-            exe: own,
         },
     )?;
     let exe = dir.join(&package.exe);
     let finish = || -> Result<Installed> {
         let sha256 = net::hash_file(&exe).context("새 exe를 읽지 못했습니다")?;
-        let kept = kept(store, &target.id);
-        clear(&kept)?;
-        shift(&old, &kept)?;
+        // 기록이 없으면 다 바꾼 것이다. 옛 파일을 지우다 꺼져도 새 버전이 남는다.
+        fs::remove_file(old.join(UNDO))?;
+        let _ = clear(&old);
         Ok(Installed {
             version: release.version.clone(),
             sha256,
@@ -391,7 +373,7 @@ fn swap(old: &Path, undo: &Undo) -> Result<()> {
 fn recover(old: &Path) -> Result<()> {
     let text = match fs::read_to_string(old.join(UNDO)) {
         Ok(text) => text,
-        // 기록을 쓰기 전이면 아직 아무것도 바꾸지 않았다.
+        // 아직 아무것도 바꾸지 않았거나 이미 다 바꿨다.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
@@ -463,39 +445,6 @@ fn clear(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// 되돌린 뒤의 exe와 그때의 설치 기록을 돌려준다.
-pub fn revert(store: &Store, target: &Target) -> Result<(PathBuf, Option<Installed>)> {
-    if busy(target) {
-        return Err(Busy.into());
-    }
-    let kept = kept(store, &target.id);
-    let text = fs::read_to_string(kept.join(UNDO)).context("보관한 이전 버전이 없습니다")?;
-    let undo: Undo = serde_json::from_str(&text)?;
-    recover(&working(store, &target.id))?;
-    let dir = target.exe.parent().context("폴더가 없습니다")?;
-    let mut seen = HashSet::new();
-    let mut out = undo.placed;
-    out.extend(undo.moved.iter().cloned());
-    out.retain(|item| dir.join(item).exists() && seen.insert(item.clone()));
-    let trash = working(store, &target.id);
-    swap(
-        &trash,
-        &Undo {
-            dir: dir.into(),
-            from: kept.clone(),
-            placed: undo.moved,
-            moved: out,
-            installed: None,
-            exe: undo.exe.clone(),
-        },
-    )?;
-    // 기록부터 지운다. 여기서 꺼져도 되돌린 상태가 남는다.
-    fs::remove_file(trash.join(UNDO))?;
-    let _ = clear(&trash);
-    let _ = clear(&kept);
-    Ok((dir.join(undo.exe), undo.installed))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn 설정은_지키고_되돌릴_수_있다() {
+    fn 설정은_지키고_옛_파일은_남기지_않는다() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path());
         let app = temp.path().join("app");
@@ -564,19 +513,14 @@ mod tests {
             r"lang\ko.txt",
         ];
         let package = package(&temp.path().join("new"), &files, "a.exe", false);
-        let done = put(&store, &target, &release(), None, &package).unwrap();
+        let done = put(&store, &target, &release(), &package).unwrap();
         assert!(done.renamed.is_none() && done.installed.version == "v2");
         assert_eq!(read(app.join("a.exe")), "새것");
         assert_eq!(read(app.join("a.ini")), "옛것");
         assert_eq!(read(app.join(r"plugins\mine.js")), "옛것");
         assert_eq!(read(app.join(r"plugins\new.js")), "새것");
-
-        assert!(can_revert(&store, "a"));
-        revert(&store, &target).unwrap();
-        assert_eq!(read(app.join("a.exe")), "옛것");
-        assert_eq!(read(app.join(r"lang\ko.txt")), "없음");
         assert_eq!(read(app.join("사용자.txt")), "옛것");
-        assert!(!can_revert(&store, "a"));
+        assert!(children(&working_all(&store)).unwrap().is_empty());
     }
 
     #[test]
@@ -590,17 +534,12 @@ mod tests {
         let target = target(app.join("Code.exe"), Source::VsCode, &[]);
         let files = ["Code.exe", r"c2\new.txt"];
         let package = package(&temp.path().join("new"), &files, "Code.exe", true);
-        put(&store, &target, &release(), None, &package).unwrap();
+        put(&store, &target, &release(), &package).unwrap();
         assert!(!app.join("c1").exists());
         assert_eq!(read(app.join(r"c2\new.txt")), "새것");
         assert_eq!(read(app.join(r"data\settings.json")), "옛것");
         assert!(blocks(&target, &app.join(r"BIN\code-tunnel.exe")));
         assert!(!blocks(&target, &app.join(r"data\x\y.exe")));
-
-        revert(&store, &target).unwrap();
-        assert_eq!(read(app.join(r"c1\old.txt")), "옛것");
-        assert!(!app.join("c2").exists());
-        assert_eq!(read(app.join(r"data\settings.json")), "옛것");
     }
 
     #[test]
@@ -612,18 +551,9 @@ mod tests {
         let target = target(temp.path().join("App_1.0.exe"), Source::Github, &[]);
         let dir = temp.path().join("new");
         let package = package(&dir, &["App_2.0.exe"], "App_2.0.exe", false);
-        let done = put(&store, &target, &release(), None, &package).unwrap();
+        let done = put(&store, &target, &release(), &package).unwrap();
         let renamed = done.renamed.unwrap();
         assert_eq!(renamed, temp.path().join("App_2.0.exe"));
-        assert!(!target.exe.exists());
-        let target = Target {
-            exe: renamed,
-            ..target
-        };
-        assert_eq!(
-            revert(&store, &target).unwrap().0,
-            temp.path().join("App_1.0.exe")
-        );
         assert!(!target.exe.exists());
     }
 
@@ -641,8 +571,6 @@ mod tests {
             from: new.clone(),
             placed: vec!["a.exe".into(), "없는 파일".into()],
             moved: vec!["a.exe".into(), "b.dll".into()],
-            installed: None,
-            exe: "a.exe".into(),
         };
         assert!(swap(&old, &undo).is_err());
         assert_eq!(read(app.join("a.exe")), "옛것");
@@ -657,6 +585,13 @@ mod tests {
         assert_eq!(read(app.join("a.exe")), "옛것");
         assert_eq!(read(app.join("b.dll")), "옛것");
         assert!(!old.exists());
+
+        // 다 바꾸고 옛 파일을 지우기 전에 꺼진 상태와, 예전에 보관한 이전 버전.
+        write(&old.join("a.exe"), "더 옛것");
+        write(&working_all(&store).join("a").join("undo.json"), "{}");
+        assert!(recover_all(&store).is_empty());
+        assert_eq!(read(app.join("a.exe")), "옛것");
+        assert!(children(&working_all(&store)).unwrap().is_empty());
     }
 
     #[test]

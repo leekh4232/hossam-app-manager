@@ -415,16 +415,6 @@ fn plan(
             ask.remember = Some((text, false));
         }
         Request::Update(ids) => return plan_update(app, ids, ask),
-        Request::Revert(id) => {
-            let entry = app_entry(app, id)?;
-            if !install::can_revert(&app.store, id) {
-                bail!("{}은(는) 되돌릴 이전 버전이 없습니다.", entry.name);
-            }
-            ask.title = format!("{} 되돌리기", entry.name);
-            ask.note = "마지막으로 업데이트하기 전의 버전으로 바꿉니다.".into();
-            ask.icon = Some(id.clone());
-            ask.yes = "되돌리기";
-        }
         Request::Remove(id) => {
             let entry = entry(app, id)?;
             before = Draft::load(&app.shared.config, id);
@@ -581,7 +571,7 @@ fn plan_update(app: &App, ids: &[String], mut ask: Ask) -> Result<(String, Ask, 
         [name] => format!("{name} 업데이트"),
         names => format!("앱 {}개 업데이트", names.len()),
     };
-    ask.note = "이전 버전은 보관하므로 되돌릴 수 있습니다.".into();
+    ask.note = "설정 파일은 그대로 둡니다. 이전 버전은 남기지 않습니다.".into();
     ask.yes = "업데이트";
     let running = exe::running();
     for target in list.iter().take(SHOWN) {
@@ -683,14 +673,6 @@ fn run(request: Request, before: Option<Draft>, job: Job) {
             return;
         }
         Request::Update(ids) => return install(job, |app| install_fresh(app, ids)),
-        Request::Revert(id) => {
-            return install(job, |app| {
-                app_entry(app, id)?;
-                let notifier = app.notifier.clone();
-                app.panel.updates.revert(&app.shared, id, notifier);
-                Ok(vec![id.clone()])
-            });
-        }
         Request::Add(_) | Request::Edit(..) | Request::Remove(_) => change(&request, before),
     };
     finish(job, done);
@@ -783,7 +765,7 @@ fn close(path: &Path, name: &str) -> Done {
     Ok((format!("{name}을(를) 닫았습니다."), "닫힘".into()))
 }
 
-/// 설치나 되돌리기를 시작하고 끝나기를 기다리게 한다.
+/// 설치를 시작하고 끝나기를 기다리게 한다.
 fn install(job: Job, start: impl FnOnce(&mut App) -> Result<Vec<String>>) {
     let failed = with(|app| {
         let result = if app.panel.backup.running() {
@@ -893,7 +875,7 @@ pub fn check_done() {
     );
 }
 
-/// 설치나 되돌리기가 끝났다.
+/// 설치가 끝났다.
 pub fn install_done() {
     answer_waits(
         |wait| matches!(wait, Wait::Install(..)),

@@ -49,8 +49,6 @@ pub struct UpdatesPage {
     toggled: HashSet<String>,
     /// 업데이트를 맡는 앱.
     ids: HashSet<String>,
-    /// 이전 버전을 보관하고 있는 앱.
-    kept: HashSet<String>,
     /// 출처를 몰라 공식 페이지만 열어 주는 앱의 id와 버전.
     manual: HashMap<String, String>,
     work: Option<Work>,
@@ -146,7 +144,6 @@ impl UpdatesPage {
             notes: HashMap::new(),
             toggled: HashSet::new(),
             ids: HashSet::new(),
-            kept: HashSet::new(),
             manual: HashMap::new(),
             work: None,
             scroll: Scroll::default(),
@@ -156,18 +153,14 @@ impl UpdatesPage {
 
     /// 파일에서 읽는 정보. 화면을 열거나 작업을 마쳤을 때 부른다.
     pub fn refresh(&mut self, shared: &Shared) {
-        let store = Store::new(&self.base);
         let targets = update::targets(&self.base, &shared.config);
         self.ids = targets.into_iter().map(|target| target.id).collect();
-        self.kept.clear();
         self.manual.clear();
         for app in model::apps(&shared.config.items) {
             if !self.ids.contains(&app.id) {
                 let path = paths::resolve(&self.base, &app.path);
                 let version = exe::version(&path).unwrap_or_default();
                 self.manual.insert(app.id.clone(), version);
-            } else if install::can_revert(&store, &app.id) {
-                self.kept.insert(app.id.clone());
             }
         }
     }
@@ -262,13 +255,13 @@ impl UpdatesPage {
             return;
         }
         let state = &shared.state;
-        let tasks: Vec<(Target, Release, Option<Installed>)> = model::apps(&shared.config.items)
+        let tasks: Vec<(Target, Release)> = model::apps(&shared.config.items)
             .into_iter()
             .filter(|app| ids.contains(&app.id))
             .filter_map(|app| {
                 let release = state.found.get(&app.id)?.clone();
                 let target = update::target(&self.base, app)?;
-                Some((target, release, installed(state, &app.id)))
+                Some((target, release))
             })
             .collect();
         // 이 프로그램은 다시 시작해야 해서 마지막에 바꾼다.
@@ -300,7 +293,7 @@ impl UpdatesPage {
                 }
                 !stop.load(Ordering::Relaxed)
             };
-            for (target, release, before) in tasks {
+            for (target, release) in tasks {
                 let id = &*target.id;
                 if !progress(id, 0, 0, 0) {
                     break;
@@ -311,8 +304,7 @@ impl UpdatesPage {
                     continue;
                 }
                 let mut report = |done, total| progress(id, release.size, done, total);
-                let result =
-                    install::install(&store, &target, &release, before.as_ref(), &mut report);
+                let result = install::install(&store, &target, &release, &mut report);
                 let outcome = match result {
                     Ok(done) => Outcome::Done(done),
                     Err(error) if error.is::<Busy>() => Outcome::Busy,
@@ -334,35 +326,6 @@ impl UpdatesPage {
                 }
             }
             notifier.send(Event::InstallDone(ready));
-        });
-    }
-
-    pub fn revert(&mut self, shared: &Shared, id: &str, notifier: Notifier) {
-        let apps = model::apps(&shared.config.items);
-        let app = apps.into_iter().find(|app| app.id == id);
-        let Some(target) = app.and_then(|app| update::target(&self.base, app)) else {
-            return;
-        };
-        if !self.idle() {
-            return;
-        }
-        self.notes.remove(id);
-        let job = Job::Install {
-            ids: vec![id.into()],
-            waiting: Vec::new(),
-            now: Some((id.into(), 0, 0)),
-        };
-        let store = Store::new(&self.base);
-        self.begin(job, move |_| {
-            let result = install::revert(&store, &target).map_err(|error| {
-                if error.is::<Busy>() {
-                    "켜져 있어 되돌리지 못했습니다. 닫고 다시 해 보세요.".into()
-                } else {
-                    format!("{error:#}")
-                }
-            });
-            notifier.send(Event::Reverted(target.id, result));
-            notifier.send(Event::InstallDone(None));
         });
     }
 
@@ -396,7 +359,7 @@ impl UpdatesPage {
         }
     }
 
-    /// 설치하거나 되돌린 앱의 개수와 그 가운데 실패한 개수.
+    /// 설치한 앱의 개수와 그 가운데 실패한 개수.
     pub fn install_done(&mut self) -> (usize, usize) {
         let Some(Work {
             job: Job::Install { ids, .. },
@@ -488,9 +451,6 @@ impl UpdatesPage {
             Some(Ok(checked)) => &*checked.current,
             _ => "",
         };
-        if self.idle() && self.kept.contains(id) {
-            line.button = Some(("되돌리기", Action::Revert(id.into())));
-        }
         if let Some(release) = shared.state.found.get(id) {
             line.picked = Some(self.is_picked(&shared.state, id));
             line.detail = if current.is_empty() {
