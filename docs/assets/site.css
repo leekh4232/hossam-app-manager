@@ -55,6 +55,20 @@ img { display: block; width: 100%; height: auto; }
 .quick dt { font-weight: 700; }
 .quick dd { color: var(--sub); }
 
+.quick dd ul { margin: 0; padding-left: 1.2em; }
+.intro { margin-top: 18px; color: var(--sub); }
+.usage { grid-column: 1 / -1; margin-top: 16px; }
+.usage h3 { font-size: 1.4rem; }
+.usage p { margin-top: 12px; color: var(--sub); }
+.usage .estimate { margin-block: 20px; padding: 14px 18px; border-radius: 8px; background: var(--button); color: var(--button-ink); font-weight: 700; }
+table { width: 100%; border-collapse: collapse; line-height: 1.6; }
+th, td { padding: 16px 24px 16px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
+thead th { border-top: 0; padding-block: 8px; white-space: nowrap; }
+tbody th { width: 25%; }
+td { color: var(--sub); }
+td:last-child { padding-right: 0; white-space: nowrap; }
+td strong { color: var(--link); font-size: 1.15em; }
+
 .split { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(28px, 6vw, 88px); align-items: center; padding-block: clamp(36px, 5vw, 64px); }
 .split p, .split ul, .split ol { margin-top: 18px; }
 .split ul, .split ol { padding-left: 1.3em; }
@@ -90,4 +104,11 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
   .hero .shot { max-height: 440px; }
   .quick dl > div { grid-template-columns: minmax(0, 1fr); }
   .nav nav { gap: 18px; }
+  /* 좁은 화면에서는 표의 줄마다 칸을 세로로 쌓고 열 이름을 칸 위에 적는다. */
+  table, tbody, tr, tbody th, td { display: block; width: auto; }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  tbody tr { padding-block: 16px; border-top: 1px solid var(--line); }
+  tbody th, td { padding: 0; border: 0; }
+  td { margin-top: 8px; }
+  td::before { content: attr(data-label); display: block; color: var(--ink); font-size: 15px; font-weight: 600; }
 }

@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hossam App Manager | 휴대용 앱 실행기</title>
-<meta name="description" content="휴대용 앱을 폴더째 들고 다니며 실행하고, 한 번에 업데이트하고, 백업하는 Windows 프로그램입니다. Claude Code 같은 AI로도 다룰 수 있습니다.">
+<meta name="description" content="휴대용 앱을 폴더째 들고 다니며 실행하고, 한 번에 업데이트하고, 백업하는 Windows 프로그램입니다. MCP로 연결한 Claude Code, Claude 데스크톱, Codex에게 말해 앱을 열고 업데이트할 수 있습니다.">
 <link rel="canonical" href="https://ham.hossam.kr/">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="ko_KR">
 <meta property="og:title" content="Hossam App Manager">
-<meta property="og:description" content="휴대용 앱을 실행하고, 업데이트하고, 백업하는 Windows 프로그램">
+<meta property="og:description" content="휴대용 앱을 실행하고, 업데이트하고, 백업하는 Windows 프로그램. Claude Code 같은 AI에게 말로 맡길 수 있습니다.">
 <meta property="og:url" content="https://ham.hossam.kr/">
 <meta property="og:image" content="https://ham.hossam.kr/assets/og.jpg">
 <meta name="twitter:card" content="summary_large_image">
@@ -26,7 +26,8 @@
   <header class="wrap nav">
     <a class="brand" href="/"><img src="assets/icon-64.png" width="32" height="32" alt="">Hossam App Manager</a>
     <nav aria-label="주 메뉴">
-      <a href="#ai">AI 연결</a>
+      <a href="#ai">AI로 쓰기</a>
+      <a href="#connect">AI 연결</a>
       <a href="#install">설치</a>
       <a href="https://github.com/leekh4232/hossam-app-manager">GitHub</a>
     </nav>
@@ -35,7 +36,7 @@
   <section class="wrap hero">
     <div>
       <h1>휴대용 앱을 한곳에서 실행하고 업데이트</h1>
-      <p class="lead">폴더에 exe 하나만 넣으면 됩니다. 앱을 찾아 열고, 새 버전을 한꺼번에 설치하고, 폴더째 다른 PC로 옮깁니다.</p>
+      <p class="lead">폴더에 exe 하나만 넣으면 됩니다. 앱을 찾아 열고, 새 버전을 한꺼번에 설치하고, 폴더째 다른 PC로 옮깁니다. 앱을 열고 업데이트하는 일은 Claude Code 같은 AI에게 말로 맡길 수도 있습니다.</p>
       <p class="get">
         <a class="btn" href="https://github.com/leekh4232/hossam-app-manager/releases/latest/download/hossam-app-manager-windows-x64.exe">Windows용 내려받기</a>
         <span>무료, 3MB, 설치 과정 없음<br>Windows 10 이상 64비트</span>
@@ -49,6 +50,55 @@
 </div>
 
 <main id="main">
+  <section class="wrap quick" id="ai">
+    <div>
+      <h2>AI로 쓰기</h2>
+      <p class="intro">AI에게 말하면 등록된 앱을 찾아 열고, 새 버전으로 업데이트합니다. HAM은 이 앱을 줄여 부르는 이름입니다.</p>
+    </div>
+    <dl>
+      <div><dt>요청 예시</dt><dd>
+        <ul>
+          <li>“HAM에서 Notepad4 열어 줘”</li>
+          <li>“HAM에 등록된 앱 중에 새 버전이 나온 것을 모두 업데이트해 줘”</li>
+          <li>“이 폴더를 HAM에 등록해 줘”</li>
+        </ul>
+      </dd></div>
+      <div><dt>연결 방식</dt><dd>AI가 다른 프로그램의 기능을 불러 쓰는 공통 규격인 MCP로 이어집니다. 실행 파일 안에 MCP 서버가 들어 있어 따로 설치할 것이 없습니다. AI가 보낸 요청은 켜져 있는 이 앱이 받아 처리하고, 앱이 꺼져 있으면 트레이로 켭니다.</dd></div>
+      <div><dt>되는 AI 프로그램</dt><dd>Claude Code, Claude 데스크톱, Codex는 단추로 등록합니다. 순서는 <a href="#connect">AI 연결</a>에 있습니다.</dd></div>
+      <div><dt>승인 창</dt><dd>닫기, 업데이트, 항목 변경은 기본 설정에서 승인 창을 거칩니다. 단, 승인 창은 이 앱을 거친 요청만 막습니다.</dd></div>
+    </dl>
+    <div class="usage">
+      <h3 id="usage">AI 사용량 비교</h3>
+      <p>이 앱에 맡기면 AI가 직접 찾고 고치는 과정이 줄어듭니다. 감소율은 그 작업을 하며 AI가 새로 읽고 쓰는 토큰을 기준으로 잡았습니다. 토큰은 AI가 글을 읽고 쓰는 양을 세는 단위입니다. 요금이나 구독 한도가 같은 비율로 줄어든다는 뜻은 아닙니다.</p>
+      <p class="estimate">실제로 측정한 값이 아니라 Claude Code가 추정한 값입니다. 작업과 모델, 대화 길이에 따라 달라집니다.</p>
+      <table role="table" aria-labelledby="usage">
+        <thead role="rowgroup">
+          <tr role="row"><th role="columnheader" scope="col">작업</th><th role="columnheader" scope="col">AI에게 직접 시킬 때</th><th role="columnheader" scope="col">이 앱을 쓰게 할 때</th><th role="columnheader" scope="col">예상 감소율</th></tr>
+        </thead>
+        <tbody role="rowgroup">
+          <tr role="row">
+            <th role="rowheader" scope="row">휴대용 앱 여러 개를 새 버전으로 업데이트</th>
+            <td role="cell" data-label="AI에게 직접 시킬 때">앱마다 릴리스를 찾아 내려받고, 설정을 남긴 채 파일을 교체하고, 오류를 읽으며 고침</td>
+            <td role="cell" data-label="이 앱을 쓰게 할 때">새 버전 확인과 업데이트를 요청하고 결과 확인</td>
+            <td role="cell" data-label="예상 감소율"><strong>70~90%</strong></td>
+          </tr>
+          <tr role="row">
+            <th role="rowheader" scope="row">이름만 알려 주고 등록된 앱 찾아 열기</th>
+            <td role="cell" data-label="AI에게 직접 시킬 때">폴더를 뒤져 실행 파일을 찾고 명령으로 실행</td>
+            <td role="cell" data-label="이 앱을 쓰게 할 때">목록에서 이름으로 찾아 열기 요청</td>
+            <td role="cell" data-label="예상 감소율"><strong>30~60%</strong></td>
+          </tr>
+          <tr role="row">
+            <th role="rowheader" scope="row">경로를 이미 아는 앱 하나 열기</th>
+            <td role="cell" data-label="AI에게 직접 시킬 때">명령 한 번으로 실행</td>
+            <td role="cell" data-label="이 앱을 쓰게 할 때">목록에서 찾아 열기 요청</td>
+            <td role="cell" data-label="예상 감소율"><strong>거의 줄지 않음</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="wrap quick">
     <h2>빠른 실행</h2>
     <dl>
@@ -91,15 +141,14 @@
     </picture>
   </section>
 
-  <section class="ai" id="ai">
+  <section class="ai" id="connect">
     <div class="wrap split">
       <div>
-        <h2>AI로 앱 다루기</h2>
-        <p>MCP 서버가 들어 있어 Claude Code, Claude 데스크톱, Codex에서 앱을 찾고, 열고, 업데이트할 수 있습니다.</p>
+        <h2>AI 연결</h2>
         <ol>
           <li>설정에서 “AI 제어”를 열고 “AI 제어 켜기”를 선택합니다. 처음에는 꺼져 있습니다.</li>
-          <li>쓰는 AI 프로그램 옆의 “등록”을 누릅니다.</li>
-          <li>새 대화에서 “HAM에서 Notepad4 열어 줘”처럼 말합니다.</li>
+          <li>쓰는 AI 프로그램 옆의 “등록”을 누릅니다. 목록에 없는 프로그램은 “설정 복사”로 복사한 내용을 MCP 설정에 붙여 넣습니다.</li>
+          <li>Claude Code는 새 대화를 시작하고, 다른 프로그램은 다시 켭니다.</li>
         </ol>
         <p>닫기, 업데이트, 항목 변경은 이 창에서 허용해야 실행됩니다. 60초 동안 답하지 않으면 거부합니다.</p>
         <p class="note">이 승인은 HAM을 거친 요청에만 적용됩니다. 컴퓨터의 파일을 직접 고칠 수 있는 AI가 다른 방법으로 프로그램을 실행하는 것은 막지 못합니다.</p>
