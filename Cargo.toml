@@ -1,0 +1,22 @@
+[package]
+name = "hossam-app-manager"
+version = "0.0.1"
+edition = "2024"
+description = "Windows 전용 휴대용 앱 실행기"
+repository = "https://github.com/leekh4232/hossam-app-manager"
+publish = false
+
+[[bin]]
+name = "HossamAppManager"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[dependencies]
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+winresource = "0.1.34"

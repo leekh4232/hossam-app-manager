@@ -1,0 +1,65 @@
+name: build
+
+# main push와 PR은 검사와 시험용 빌드만 한다. 사용자에게 배포되는 릴리스는 v* 태그로만 만든다.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ASSET: hossam-app-manager-windows-x64.exe
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 태그와 프로그램 버전 비교
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::태그 $GITHUB_REF_NAME 와 Cargo.toml 버전 $version 이 다릅니다."
+            exit 1
+          fi
+      - name: 코드 모양 검사
+        run: cargo fmt --check
+      - name: 코드 검사
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: 테스트
+        run: cargo test --locked
+      - name: 빌드
+        run: cargo build --locked --release
+      - name: 결과 파일 준비
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/HossamAppManager.exe "dist/$ASSET"
+          cd dist && sha256sum "$ASSET" > "$ASSET.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hossam-app-manager-windows
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: hossam-app-manager-windows
+          path: dist
+      - name: 릴리스 만들기
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

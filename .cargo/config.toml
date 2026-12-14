@@ -1,0 +1,3 @@
+# C 런타임을 exe에 포함해, 다른 PC에서 VC++ 재배포 패키지 없이 실행되게 한다.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
