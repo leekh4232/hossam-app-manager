@@ -42,11 +42,47 @@ pub struct Options {
     pub empty: Vec<String>,
 }
 
+impl Options {
+    /// 기본으로 뺄 것을 채운다. `exe`를 주면 실행하면 풀리는 백업이 된다.
+    pub fn standard(source: &Path, output: PathBuf, exe: Option<&Path>) -> Self {
+        Self {
+            source: source.into(),
+            output,
+            stub: exe.map(Into::into),
+            exclude: default_exclude(),
+            empty: vec![VSCODE_DATA_DIR.into()],
+        }
+    }
+
+    pub fn include_ssh(&mut self) {
+        self.exclude.retain(|name| name != SSH_DIR);
+    }
+
+    pub fn include_vscode_data(&mut self) {
+        self.empty.clear();
+    }
+}
+
+/// 폴더 안 파일 크기의 합. 읽지 못한 것은 세지 않는다.
+pub fn folder_size(dir: &Path) -> u64 {
+    let Ok(children) = fs::read_dir(dir) else {
+        return 0;
+    };
+    children
+        .flatten()
+        .map(|child| match child.file_type() {
+            Ok(kind) if kind.is_dir() => folder_size(&child.path()),
+            Ok(kind) if kind.is_file() => child.metadata().map_or(0, |data| data.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// 개인 키를 실수로 배포하지 않도록 기본으로 뺀다.
 pub const SSH_DIR: &str = ".ssh";
 pub const VSCODE_DATA_DIR: &str = "VSCode/data";
 
-pub fn default_exclude() -> Vec<String> {
+fn default_exclude() -> Vec<String> {
     vec![SSH_DIR.into(), format!("{DATA_DIR}/{BACKUP_DIR}")]
 }
 

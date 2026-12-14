@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use roxmltree::{Document, Node};
 
 use crate::{
-    model::{App, AppState, Config, Group, Item, State, unique_id},
+    model::{App, AppState, Config, Folder, Group, Item, State, unique_id},
     paths,
 };
 
@@ -30,6 +30,7 @@ fn parse(text: &str, base: &Path) -> Result<Imported> {
         base,
         used: HashSet::new(),
         state: State::default(),
+        folders: Vec::new(),
         warnings: Vec::new(),
     };
     let files = child(document.root_element(), "files").context("<files>가 없습니다")?;
@@ -44,6 +45,7 @@ fn parse(text: &str, base: &Path) -> Result<Imported> {
     Ok(Imported {
         config: Config {
             items,
+            folders: importer.folders,
             ..Config::default()
         },
         state: importer.state,
@@ -55,6 +57,7 @@ struct Importer<'a> {
     base: &'a Path,
     used: HashSet<String>,
     state: State,
+    folders: Vec<Folder>,
     warnings: Vec<String>,
 }
 
@@ -63,7 +66,14 @@ impl Importer<'_> {
         let mut items = Vec::new();
         for node in parent.children().filter(Node::is_element) {
             match node.tag_name().name() {
-                "file" => items.push(Item::App(self.app(node))),
+                "file" => {
+                    let app = self.app(node);
+                    if self.is_folder(&app) {
+                        self.folder(app);
+                    } else {
+                        items.push(Item::App(app));
+                    }
+                }
                 "separator" => items.push(Item::Separator),
                 // 그룹이 든 실제 파일을 보지 못했다. 항목이 바로 들어 있거나
                 // <files>로 한 번 더 감싼 두 경우를 모두 받는다.
@@ -131,6 +141,24 @@ impl Importer<'_> {
             self.state.apps.insert(app.id.clone(), state);
         }
         app
+    }
+
+    /// PStart는 폴더도 파일처럼 등록한다. 없는 대상은 확장자로 짐작한다.
+    fn is_folder(&self, app: &App) -> bool {
+        let target = paths::resolve(self.base, &app.path);
+        target.is_dir() || !target.exists() && target.extension().is_none()
+    }
+
+    fn folder(&mut self, app: App) {
+        if app.run_on_startup {
+            self.warn(&app.name, "폴더의 자동 실행은 지원하지 않습니다.");
+        }
+        self.folders.push(Folder {
+            id: app.id,
+            name: app.name,
+            path: app.path,
+            group: String::new(),
+        });
     }
 
     fn path(&self, original: &str) -> String {
@@ -211,15 +239,17 @@ mod tests {
               <runcount>18</runcount><rundate>2026/12/11 11:01:17</rundate></file>
             <separator></separator>
             <file name="Apps"><path>..\Apps</path></file>"#);
-        let [Item::App(first), Item::Separator, Item::App(second)] = &result.config.items[..]
-        else {
+        let [Item::App(first), Item::Separator] = &result.config.items[..] else {
             panic!("순서가 다름: {:?}", result.config.items);
         };
         assert_eq!(
             (first.path.as_str(), first.run_on_startup),
             (r"Up\up.exe", true)
         );
-        assert_eq!(second.path, ".");
+        let [second] = &result.config.folders[..] else {
+            panic!("폴더가 다름: {:?}", result.config.folders);
+        };
+        assert_eq!((second.name.as_str(), second.path.as_str()), ("Apps", "."));
         let state = &result.state.apps[&first.id];
         assert_eq!(state.run_count, 18);
         assert_eq!(state.last_run.as_deref(), Some("2026-12-11T11:01:17"));

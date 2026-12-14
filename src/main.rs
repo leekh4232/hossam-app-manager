@@ -4,7 +4,7 @@
 
 mod commands;
 mod dialog;
-mod window;
+mod ui;
 
 use std::process::ExitCode;
 

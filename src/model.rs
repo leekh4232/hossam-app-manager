@@ -18,6 +18,10 @@ pub struct Config {
     pub settings: Settings,
     #[serde(default)]
     pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sites: Vec<Site>,
 }
 
 impl Default for Config {
@@ -26,6 +30,8 @@ impl Default for Config {
             version: FORMAT_VERSION,
             settings: Settings::default(),
             items: Vec::new(),
+            folders: Vec::new(),
+            sites: Vec::new(),
         }
     }
 }
@@ -56,7 +62,7 @@ pub enum Item {
     Separator,
 }
 
-/// 실행할 대상. 프로그램뿐 아니라 폴더와 문서도 여기에 담는다.
+/// 실행할 프로그램이나 문서.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct App {
@@ -87,12 +93,47 @@ pub struct Group {
     pub items: Vec<Item>,
 }
 
+/// 즐겨찾는 폴더. id는 앱, 사이트와도 겹치지 않는다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+}
+
+/// 웹 사이트 즐겨찾기.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Site {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct State {
     pub version: u32,
+    /// 폴더와 사이트의 기록도 id로 함께 담는다.
     #[serde(default)]
     pub apps: BTreeMap<String, AppState>,
+    /// 주 창의 마지막 위치와 크기(왼쪽, 위, 너비, 높이). 화면 픽셀 단위.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<[i32; 4]>,
+}
+
+impl State {
+    /// 실행 기록을 하나 늘린다.
+    pub fn record(&mut self, id: &str, time: String) {
+        let app = self.apps.entry(id.into()).or_default();
+        app.run_count += 1;
+        app.last_run = Some(time);
+    }
 }
 
 impl Default for State {
@@ -100,6 +141,7 @@ impl Default for State {
         Self {
             version: FORMAT_VERSION,
             apps: BTreeMap::new(),
+            window: None,
         }
     }
 }

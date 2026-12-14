@@ -1,0 +1,1437 @@
+//! 창과 트레이 아이콘을 만들고 Windows 메시지를 나눠 준다.
+//!
+//! 화면 상태는 모두 `APP` 하나에 있다. Windows 함수 가운데에는 끝나기 전에 같은 스레드로
+//! 메시지를 다시 보내는 것이 많다(창 숨기기, 알림 창 등). 그래서 `with`로 상태를 빌린 동안에는
+//! 그런 함수를 부르지 않고, 빌림이 끝난 뒤 `perform`에서 부른다.
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::mpsc::{Receiver, Sender, channel},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use hossam_app_manager::{
+    backup::Report,
+    catalog::{self, Entry, Kind},
+    launch,
+    model::{Config, State},
+    paths,
+    store::Store,
+};
+use windows::{
+    Win32::{
+        Foundation::{
+            COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND,
+            LPARAM, LRESULT, POINT, RECT, WPARAM,
+        },
+        Graphics::{
+            Dwm::{
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+                DwmSetWindowAttribute,
+            },
+            Gdi::{
+                ClientToScreen, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DeleteObject,
+                FW_NORMAL, GetDC, GetMonitorInfoW, HBRUSH, HDC, HFONT, InvalidateRect,
+                MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+                MonitorFromRect, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
+                SetTextColor, TRANSPARENT, TextOutW, ValidateRect,
+            },
+        },
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            LibraryLoader::GetModuleHandleW,
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::CF_UNICODETEXT,
+            Threading::CreateMutexW,
+        },
+        UI::{
+            Controls::WM_MOUSELEAVE,
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetSystemMetricsForDpi},
+            Input::KeyboardAndMouse::{
+                GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+                TrackMouseEvent, VIRTUAL_KEY, VK_APPS, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
+                VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+            },
+            Shell::{
+                DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
+                NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
+                NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SetWindowSubclass,
+                Shell_NotifyIconW,
+            },
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+use super::{
+    backup_page::BackupPage,
+    canvas::{Gfx, scale},
+    icons::{self, Pixels},
+    menu::{Content, Menu},
+    panel::{Page, Panel, TITLE_BUTTONS, TITLE_HEIGHT},
+    surface::Surface,
+    theme::Theme,
+};
+use crate::dialog;
+
+/// build.rs가 exe에 넣은 아이콘의 번호. Windows는 작은 번호를 이름 대신 받는다.
+const ICON_ID: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
+/// 이 프로그램 자신의 아이콘을 담는 이름. 항목의 id에는 '*'가 들어갈 수 없다.
+pub const EXE_ICON: &str = "*";
+
+const PANEL_CLASS: PCWSTR = w!("HossamAppManager.Panel");
+const MENU_CLASS: PCWSTR = w!("HossamAppManager.Menu");
+const PANEL_STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_POPUP.0
+        | WS_CAPTION.0
+        | WS_THICKFRAME.0
+        | WS_SYSMENU.0
+        | WS_MINIMIZEBOX.0
+        | WS_CLIPCHILDREN.0,
+);
+const PANEL_SIZE: (f32, f32) = (420.0, 700.0);
+const PANEL_MIN: (f32, f32) = (360.0, 560.0);
+
+/// 키보드로 트레이 아이콘을 골랐을 때의 알림(shellapi.h).
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+
+/// 다른 스레드가 보낸 `Event`가 있다.
+const WM_WAKE: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+/// 두 번째로 실행된 프로그램이 보낸다. 주 창을 연다.
+const WM_SHOW: u32 = WM_APP + 3;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// `tile`은 같은 앱이 "자주 쓰는 앱"에도 있을 때 둘을 구분한다.
+    Open {
+        id: String,
+        tile: bool,
+    },
+    OpenLocation(String),
+    CopyTarget(String),
+    Tab(Kind),
+    Submenu(Option<Kind>),
+    ShowPanel,
+    Minimize,
+    Close,
+    Quit,
+    ShowBackup,
+    Back,
+    PickOutput,
+    Format(bool),
+    ToggleVscode,
+    ToggleSsh,
+    StartBackup,
+    StopBackup,
+    RevealBackup,
+}
+
+pub enum Event {
+    Icon {
+        id: String,
+        missing: bool,
+        pixels: Option<Pixels>,
+    },
+    FolderSize(u64),
+    BackupProgress(u64, u64, String),
+    BackupDone(Result<Report, String>),
+}
+
+/// 다른 스레드에서 화면 스레드로 소식을 보낸다.
+#[derive(Clone)]
+pub struct Notifier {
+    sender: Sender<Event>,
+    window: isize,
+}
+
+impl Notifier {
+    pub fn send(&self, event: Event) {
+        if self.sender.send(event).is_ok() {
+            // SAFETY: 창이 이미 없어졌으면 오류만 돌려준다.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(self.window as *mut _)),
+                    WM_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
+}
+
+/// 화면들이 함께 보는 자료.
+pub struct Shared {
+    pub list: Vec<Entry>,
+    pub state: State,
+    pub icons: HashMap<String, Pixels>,
+    pub missing: HashSet<String>,
+}
+
+struct App {
+    store: Store,
+    config: Config,
+    shared: Shared,
+    panel: Panel,
+    menu: Menu,
+    edit: HWND,
+    edit_font: HFONT,
+    edit_brush: HBRUSH,
+    notifier: Notifier,
+    events: Receiver<Event>,
+    icon: HICON,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// 화면 상태를 빌린다. 이미 빌린 동안 다시 불리면 `None`.
+fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// 프로그램이 한 번만 실행되게 한다. 살아 있는 동안 자리를 차지한다.
+pub struct SingleInstance(HANDLE);
+
+impl SingleInstance {
+    /// 이미 실행 중이면 그쪽 창을 열고 `None`을 돌려준다.
+    pub fn claim() -> Result<Option<Self>> {
+        // SAFETY: 이름은 정적 문자열이고, 핸들은 Drop에서 닫는다.
+        unsafe {
+            let mutex = CreateMutexW(None, false, w!(r"Local\HossamAppManager"))?;
+            let only = Self(mutex);
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Ok(Some(only));
+            }
+            if let Ok(window) = FindWindowW(PANEL_CLASS, None) {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(Some(window), WM_SHOW, WPARAM(0), LPARAM(0));
+            }
+            Ok(None)
+        }
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        // SAFETY: claim()에서 받은 핸들이다.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// 종료할 때까지 돌아오지 않는다.
+pub fn run(store: Store, exe: PathBuf, show: bool) -> Result<()> {
+    let config = store.load_config()?.unwrap_or_default();
+    let state = store.load_state()?;
+    let show = show && config.settings.show_panel_on_startup;
+
+    // SAFETY: 이 스레드에서만 창을 만들고 메시지를 처리한다. 넘기는 값은 호출이 끝날 때까지 살아 있다.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        register(instance)?;
+        let panel = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PANEL_CLASS,
+            w!("Hossam App Manager"),
+            PANEL_STYLE,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        let menu = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            MENU_CLASS,
+            w!("Hossam App Manager 메뉴"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("EDIT"),
+            None,
+            WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            0,
+            0,
+            Some(panel),
+            None,
+            Some(instance),
+            None,
+        )?;
+        let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+        let corner = DWMWCP_ROUND;
+        // Windows 10에는 없는 설정이라 실패해도 된다.
+        let _ = DwmSetWindowAttribute(
+            menu,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            size_of_val(&corner) as u32,
+        );
+
+        let side = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        let icon = LoadImageW(
+            Some(instance),
+            ICON_ID,
+            IMAGE_ICON,
+            side,
+            side,
+            LR_DEFAULTCOLOR,
+        )?;
+        let (sender, events) = channel();
+        let notifier = Notifier {
+            sender,
+            window: panel.0 as isize,
+        };
+        let gfx = Gfx::new()?;
+        let theme = Theme::system();
+        let backup = BackupPage::new(store.base(), &exe);
+        let app = App {
+            shared: Shared {
+                list: catalog::entries(&config),
+                state,
+                icons: HashMap::new(),
+                missing: HashSet::new(),
+            },
+            panel: Panel::new(Rc::clone(&gfx), panel, theme, backup),
+            menu: Menu::new(gfx, menu, theme),
+            store,
+            config,
+            edit,
+            edit_font: HFONT::default(),
+            edit_brush: HBRUSH::default(),
+            notifier,
+            events,
+            icon: HICON(icon.0),
+        };
+        app.load_icons(&exe);
+        APP.with(|slot| *slot.borrow_mut() = Some(app));
+
+        apply_theme();
+        place_panel(panel);
+        update_edit_font();
+        sync_edit();
+        add_tray_icon();
+        if show {
+            show_panel();
+        }
+        let result = message_loop(panel, menu, edit);
+        tray(NIM_DELETE, |_| {});
+        APP.with(|slot| slot.borrow_mut().take());
+        result
+    }
+}
+
+unsafe fn register(instance: HINSTANCE) -> Result<()> {
+    for class_name in [PANEL_CLASS, MENU_CLASS] {
+        // SAFETY: 이름은 정적 문자열이다.
+        unsafe {
+            let class = WNDCLASSW {
+                style: CS_DBLCLKS
+                    | if class_name == MENU_CLASS {
+                        CS_DROPSHADOW
+                    } else {
+                        WNDCLASS_STYLES(0)
+                    },
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                hIcon: LoadIconW(Some(instance), ICON_ID)?,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                return Err(windows::core::Error::from_thread())
+                    .context("창을 준비하지 못했습니다");
+            }
+        }
+    }
+    Ok(())
+}
+
+unsafe fn message_loop(panel: HWND, menu: HWND, edit: HWND) -> Result<()> {
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: 메시지 구조체는 이 함수가 갖고 있다.
+        unsafe {
+            // GetMessageW는 종료면 0, 오류면 -1을 돌려준다. as_bool()로는 오류를 구분할 수 없다.
+            match GetMessageW(&mut message, None, 0, 0).0 {
+                0 => return Ok(()),
+                -1 => return Err(windows::core::Error::from_thread().into()),
+                _ => {}
+            }
+            let on_panel = message.hwnd == panel || message.hwnd == edit;
+            if message.message == WM_KEYDOWN && (on_panel || message.hwnd == menu) {
+                let key = VIRTUAL_KEY(message.wParam.0 as u16);
+                if press(on_panel, key) {
+                    continue;
+                }
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+impl App {
+    fn load_icons(&self, exe: &Path) {
+        let base = self.store.base();
+        let mut targets = vec![(EXE_ICON.to_string(), exe.to_path_buf())];
+        targets.extend(
+            self.shared
+                .list
+                .iter()
+                .filter(|entry| entry.kind != Kind::Site)
+                .map(|entry| (entry.id.clone(), paths::resolve(base, &entry.target))),
+        );
+        // 가장 크게 쓰는 곳이 36이라 48이면 줄여 그려도 또렷하다.
+        let size = (48.0 * self.panel.ui.canvas.scale()) as u32;
+        icons::load(targets, size, self.notifier.clone());
+    }
+
+    fn surface(&mut self, hwnd: HWND) -> &mut Surface {
+        if hwnd == self.menu.ui.hwnd {
+            &mut self.menu.ui
+        } else {
+            &mut self.panel.ui
+        }
+    }
+
+    fn receive(&mut self) -> Vec<Event> {
+        let mut rest = Vec::new();
+        for event in self.events.try_iter() {
+            match event {
+                Event::Icon {
+                    id,
+                    missing,
+                    pixels,
+                } => {
+                    if missing {
+                        self.shared.missing.insert(id);
+                    } else if let Some(pixels) = pixels {
+                        self.shared.icons.insert(id, pixels);
+                    }
+                }
+                Event::FolderSize(size) => self.panel.backup.set_size(size),
+                Event::BackupProgress(done, total, name) => {
+                    self.panel.backup.set_progress((done, total, name));
+                }
+                done @ Event::BackupDone(_) => rest.push(done),
+            }
+        }
+        rest
+    }
+}
+
+/// 같은 스레드의 창을 다시 그리게 한다.
+fn redraw(hwnd: HWND) {
+    // SAFETY: 잘못된 창이면 실패만 한다.
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+fn handles() -> Option<(HWND, HWND, HWND)> {
+    with(|app| (app.panel.ui.hwnd, app.menu.ui.hwnd, app.edit))
+}
+
+/// 고른 동작을 실행한다. 상태를 빌리지 않은 곳에서만 부른다.
+fn perform(action: Action) {
+    let Some((panel, menu, edit)) = handles() else {
+        return;
+    };
+    if !matches!(action, Action::Submenu(_)) {
+        hide_menu();
+    }
+    match action {
+        Action::Open { id, .. } => open(&id),
+        Action::OpenLocation(id) => {
+            let target = with(|app| {
+                let entry = app.shared.list.iter().find(|entry| entry.id == id)?;
+                Some(paths::resolve(app.store.base(), &entry.target))
+            });
+            if let Some(dir) = target.flatten().as_deref().and_then(Path::parent) {
+                report(launch::open_folder(dir));
+            }
+        }
+        Action::CopyTarget(id) => {
+            let text = with(|app| {
+                let entry = app.shared.list.iter().find(|entry| entry.id == id)?;
+                Some(match entry.kind {
+                    Kind::Site => entry.target.clone(),
+                    _ => paths::resolve(app.store.base(), &entry.target)
+                        .display()
+                        .to_string(),
+                })
+            });
+            if let Some(text) = text.flatten() {
+                report(copy(panel, &text));
+            }
+        }
+        Action::Tab(kind) => {
+            with(|app| app.panel.set_tab(kind));
+        }
+        Action::Submenu(kind) => {
+            let content = kind.map_or(Content::Tray, Content::List);
+            let position = with(|app| app.menu.content.clone());
+            show_menu(content, None);
+            // 하위 목록에서 돌아오면 들어갔던 줄을 다시 고른다.
+            if let (None, Some(Content::List(from))) = (kind, position) {
+                with(|app| app.menu.ui.focus = Some(Action::Submenu(Some(from))));
+            }
+            redraw(menu);
+        }
+        Action::ShowPanel => show_panel(),
+        Action::Minimize => {
+            let _ = unsafe { ShowWindow(panel, SW_MINIMIZE) };
+        }
+        Action::Close => hide_panel(),
+        Action::Quit => quit(),
+        Action::ShowBackup => {
+            with(|app| {
+                app.panel.page = Page::Backup;
+                app.panel.ui.focus = None;
+                app.panel.backup.open(app.notifier.clone());
+            });
+            sync_edit();
+        }
+        Action::Back => {
+            with(|app| {
+                app.panel.page = Page::Main;
+                app.panel.ui.focus = None;
+            });
+            sync_edit();
+        }
+        Action::PickOutput => {
+            let now = with(|app| {
+                let page = &app.panel.backup;
+                (page.output.clone(), page.zip)
+            });
+            if let Some((output, zip)) = now
+                && let Some(chosen) = dialog::save_file(panel, &output, zip)
+            {
+                with(|app| {
+                    app.panel.backup.output = chosen;
+                    let zip = app.panel.backup.zip;
+                    app.panel.backup.set_zip(zip);
+                });
+            }
+        }
+        Action::Format(zip) => {
+            with(|app| app.panel.backup.set_zip(zip));
+        }
+        Action::ToggleVscode => {
+            with(|app| app.panel.backup.vscode ^= true);
+        }
+        Action::ToggleSsh => {
+            with(|app| app.panel.backup.ssh ^= true);
+        }
+        Action::StartBackup => {
+            with(|app| app.panel.backup.start(app.notifier.clone()));
+        }
+        Action::StopBackup => {
+            with(|app| app.panel.backup.stop());
+        }
+        Action::RevealBackup => {
+            let dir = with(|app| app.panel.backup.output.parent().map(Path::to_path_buf));
+            if let Some(dir) = dir.flatten() {
+                report(launch::open_folder(&dir));
+            }
+        }
+    }
+    redraw(panel);
+    redraw(edit);
+}
+
+fn report<T>(result: Result<T>) -> Option<T> {
+    result
+        .map_err(|error| dialog::error(false, &format!("{error:#}")))
+        .ok()
+}
+
+fn open(id: &str) {
+    let Some((base, config)) = with(|app| (app.store.base().to_path_buf(), app.config.clone()))
+    else {
+        return;
+    };
+    if report(launch::open(&base, &config, id)) != Some(true) {
+        return;
+    }
+    let saved = with(|app| {
+        app.shared.state.record(id, launch::now());
+        // 방금 실행했으니 대상은 있다.
+        app.shared.missing.remove(id);
+        app.store.save_state(&app.shared.state)
+    });
+    saved.and_then(report);
+}
+
+fn copy(owner: HWND, text: &str) -> Result<()> {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // SAFETY: 잡은 메모리 크기만큼만 쓴다. SetClipboardData가 성공하면 메모리는 Windows 것이 된다.
+    unsafe {
+        OpenClipboard(Some(owner)).context("클립보드를 열지 못했습니다")?;
+        let result = (|| -> windows::core::Result<()> {
+            EmptyClipboard()?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(&*text))?;
+            let place = GlobalLock(memory).cast::<u16>();
+            if place.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
+            place.copy_from_nonoverlapping(text.as_ptr(), text.len());
+            let _ = GlobalUnlock(memory);
+            SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(memory.0)))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result.context("클립보드에 복사하지 못했습니다")
+    }
+}
+
+fn quit() {
+    let running = with(|app| app.panel.backup.running()).unwrap_or(false);
+    if running && !dialog::confirm("백업하는 중입니다.\n\n백업을 중지하고 종료할까요?")
+    {
+        return;
+    }
+    save_window();
+    with(|app| app.panel.backup.stop_and_wait());
+    // SAFETY: 메시지 루프를 끝낸다.
+    unsafe { PostQuitMessage(0) };
+}
+
+// ── 주 창 ──────────────────────────────────────────────
+
+fn show_panel() {
+    let Some((panel, _, edit)) = handles() else {
+        return;
+    };
+    let typing = with(|app| app.panel.page == Page::Main).unwrap_or(true);
+    // SAFETY: 이 스레드의 창이다.
+    unsafe {
+        let minimized = IsIconic(panel).as_bool();
+        let _ = ShowWindow(panel, if minimized { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(panel);
+        let _ = SetFocus(Some(if typing { edit } else { panel }));
+    }
+}
+
+fn hide_panel() {
+    let Some((panel, ..)) = handles() else {
+        return;
+    };
+    save_window();
+    // SAFETY: 이 스레드의 창이다.
+    let _ = unsafe { ShowWindow(panel, SW_HIDE) };
+    with(|app| {
+        if let Ok(gfx) = Gfx::new() {
+            app.panel.ui.canvas.replace_gfx(Rc::clone(&gfx));
+            app.menu.ui.canvas.replace_gfx(gfx);
+        }
+    });
+}
+
+fn save_window() {
+    let Some((panel, ..)) = handles() else {
+        return;
+    };
+    let mut area = RECT::default();
+    // SAFETY: 출력 변수는 호출이 끝날 때까지 살아 있다.
+    unsafe {
+        if IsIconic(panel).as_bool() || GetWindowRect(panel, &mut area).is_err() {
+            return;
+        }
+    }
+    let now = [
+        area.left,
+        area.top,
+        area.right - area.left,
+        area.bottom - area.top,
+    ];
+    with(|app| {
+        if app.shared.state.window != Some(now) {
+            app.shared.state.window = Some(now);
+            // 위치는 잃어도 되는 정보라 실패를 알리지 않는다.
+            let _ = app.store.save_state(&app.shared.state);
+        }
+    });
+}
+
+/// 저장된 자리에 놓는다. 모니터가 바뀌어 보이지 않을 자리면 작업 표시줄 근처에 놓는다.
+fn place_panel(panel: HWND) {
+    let saved = with(|app| app.shared.state.window).flatten();
+    let factor = scale(panel);
+    // SAFETY: 이 스레드의 창이고 출력 변수는 호출이 끝날 때까지 살아 있다.
+    unsafe {
+        let saved = saved
+            .map(|[x, y, width, height]| RECT {
+                left: x,
+                top: y,
+                right: x.saturating_add(width),
+                bottom: y.saturating_add(height),
+            })
+            .filter(|area| !MonitorFromRect(area, MONITOR_DEFAULTTONULL).is_invalid());
+        let area = saved.unwrap_or_else(|| {
+            let work = work_area(POINT { x: 0, y: 0 });
+            let mut frame = RECT {
+                right: (PANEL_SIZE.0 * factor) as i32,
+                bottom: (PANEL_SIZE.1 * factor) as i32,
+                ..Default::default()
+            };
+            let dpi = (factor * 96.0) as u32;
+            let _ = AdjustWindowRectExForDpi(
+                &mut frame,
+                PANEL_STYLE,
+                false,
+                WINDOW_EX_STYLE::default(),
+                dpi,
+            );
+            let gap = (12.0 * factor) as i32;
+            let width = frame.right - frame.left;
+            // 제목 줄까지 직접 그리므로 위쪽 테두리는 더하지 않는다.
+            let height = frame.bottom.min(work.bottom - work.top - gap * 2);
+            RECT {
+                left: work.right - gap - width,
+                top: work.bottom - gap - height,
+                right: work.right - gap,
+                bottom: work.bottom - gap,
+            }
+        });
+        let _ = SetWindowPos(
+            panel,
+            None,
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+fn work_area(point: POINT) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 가장 가까운 모니터는 항상 있다.
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    info.rcWork
+}
+
+/// 검색 입력 칸을 그림에 맞춰 옮기고, 검색이 없는 화면에서는 숨긴다.
+fn sync_edit() {
+    let Some((panel, area, edit, factor)) = with(|app| {
+        let ui = &app.panel.ui;
+        (ui.hwnd, app.panel.edit_area(), app.edit, ui.canvas.scale())
+    }) else {
+        return;
+    };
+    let px = |value: f32| (value * factor).round() as i32;
+    // SAFETY: 이 스레드의 창이다.
+    unsafe {
+        match area {
+            Some(area) => {
+                let _ = SetWindowPos(
+                    edit,
+                    None,
+                    px(area.left),
+                    px(area.top),
+                    px(area.right - area.left),
+                    px(area.bottom - area.top),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                if GetForegroundWindow() == panel {
+                    let _ = SetFocus(Some(edit));
+                }
+            }
+            None => {
+                if GetForegroundWindow() == panel {
+                    let _ = SetFocus(Some(panel));
+                }
+                let _ = ShowWindow(edit, SW_HIDE);
+            }
+        }
+    }
+}
+
+/// 비어 있는 검색 칸에 안내 글을 그린다. Windows의 기본 안내 글은 어두운 모드에서 거의 보이지 않는다.
+extern "system" fn edit_proc(
+    edit: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: 받은 인자를 그대로 넘기고, 빌린 화면 핸들은 바로 돌려준다.
+    unsafe {
+        let result = DefSubclassProc(edit, message, wparam, lparam);
+        if message == WM_PAINT
+            && GetWindowTextLengthW(edit) == 0
+            && let Some((color, font)) = with(|app| (app.panel.ui.theme.sub, app.edit_font))
+        {
+            let dc = GetDC(Some(edit));
+            let old = SelectObject(dc, font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, gdi_color(color));
+            let _ = TextOutW(dc, 1, 0, w!("앱, 폴더, 사이트 검색").as_wide());
+            SelectObject(dc, old);
+            ReleaseDC(Some(edit), dc);
+        }
+        result
+    }
+}
+
+fn update_edit_font() {
+    let Some((edit, name, factor)) = with(|app| {
+        let canvas = &app.panel.ui.canvas;
+        (app.edit, canvas.text_font(), canvas.scale())
+    }) else {
+        return;
+    };
+    // SAFETY: 새 글꼴을 컨트롤에 넘긴 뒤에 옛 글꼴을 지운다.
+    unsafe {
+        let font = CreateFontW(
+            -(14.0 * factor).round() as i32,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            0,
+            &name,
+        );
+        SendMessageW(
+            edit,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        if let Some(old) = with(|app| std::mem::replace(&mut app.edit_font, font)) {
+            let _ = DeleteObject(old.into());
+        }
+    }
+}
+
+fn apply_theme() {
+    let theme = Theme::system();
+    let Some((panel, menu, edit)) = handles() else {
+        return;
+    };
+    // SAFETY: 이 스레드의 창이다. 어두운 모드 표시는 Windows 10 일부에서 실패해도 된다.
+    unsafe {
+        let brush = CreateSolidBrush(gdi_color(theme.card));
+        let old = with(|app| {
+            app.panel.ui.theme = theme;
+            app.menu.ui.theme = theme;
+            std::mem::replace(&mut app.edit_brush, brush)
+        });
+        if let Some(old) = old {
+            let _ = DeleteObject(old.into());
+        }
+        let dark = windows::core::BOOL::from(theme.dark);
+        for window in [panel, menu] {
+            let _ = DwmSetWindowAttribute(
+                window,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark).cast(),
+                size_of_val(&dark) as u32,
+            );
+            redraw(window);
+        }
+        let _ = InvalidateRect(Some(edit), None, true);
+    }
+}
+
+fn gdi_color(color: super::canvas::Color) -> COLORREF {
+    let part = |value: f32, shift: u32| ((value * 255.0).round() as u32) << shift;
+    COLORREF(part(color.r, 0) | part(color.g, 8) | part(color.b, 16))
+}
+
+// ── 메뉴 ───────────────────────────────────────────────
+
+/// `at`이 없으면 열려 있는 메뉴의 내용만 바꾸고 아래쪽 자리를 지킨다.
+fn show_menu(content: Content, at: Option<POINT>) {
+    let Some((menu, (width, height))) = with(|app| {
+        let size = app.menu.set(content, &app.shared);
+        (app.menu.ui.hwnd, size)
+    }) else {
+        return;
+    };
+    // SAFETY: 이 스레드의 창이고 출력 변수는 호출이 끝날 때까지 살아 있다.
+    unsafe {
+        let mut now = RECT::default();
+        let _ = GetWindowRect(menu, &mut now);
+        let anchor = at.unwrap_or(POINT {
+            x: now.left,
+            y: now.bottom,
+        });
+        if at.is_some() {
+            // 모니터마다 배율이 다를 수 있어 먼저 옮긴 뒤에 크기를 잰다.
+            let _ = SetWindowPos(
+                menu,
+                None,
+                anchor.x,
+                anchor.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let factor = scale(menu);
+        let work = work_area(anchor);
+        let width = (width * factor).round() as i32;
+        let height = ((height * factor).round() as i32).min(work.bottom - work.top);
+        let x = anchor.x.min(work.right - width).max(work.left);
+        // 아래에 자리가 없으면 위로 편다.
+        let y = if at.is_some() && anchor.y + height <= work.bottom {
+            anchor.y
+        } else {
+            anchor.y.min(work.bottom) - height
+        };
+        let _ = SetWindowPos(
+            menu,
+            Some(HWND_TOPMOST),
+            x,
+            y.max(work.top),
+            width,
+            height,
+            SWP_SHOWWINDOW,
+        );
+        // 다른 곳을 누르면 닫히려면 활성 창이어야 한다.
+        let _ = SetForegroundWindow(menu);
+        let _ = SetFocus(Some(menu));
+    }
+    redraw(menu);
+}
+
+fn hide_menu() {
+    let Some((_, menu, _)) = handles() else {
+        return;
+    };
+    // SAFETY: 이 스레드의 창이다.
+    if unsafe { IsWindowVisible(menu) }.as_bool() {
+        let _ = unsafe { ShowWindow(menu, SW_HIDE) };
+        with(|app| {
+            app.menu.closed = Some(Instant::now());
+            app.menu.ui.canvas.release();
+        });
+    }
+}
+
+// ── 트레이 ─────────────────────────────────────────────
+
+fn tray(message: NOTIFY_ICON_MESSAGE, fill: impl FnOnce(&mut NOTIFYICONDATAW)) -> bool {
+    let Some((panel, icon)) = with(|app| (app.panel.ui.hwnd, app.icon)) else {
+        return false;
+    };
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: panel,
+        uID: 1,
+        hIcon: icon,
+        uCallbackMessage: WM_TRAY,
+        ..Default::default()
+    };
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    fill(&mut data);
+    // SAFETY: 구조체는 호출이 끝날 때까지 살아 있다.
+    unsafe { Shell_NotifyIconW(message, &data) }.as_bool()
+}
+
+fn add_tray_icon() {
+    tray(NIM_ADD, |data| {
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        fill_text(&mut data.szTip, "Hossam App Manager");
+    });
+    tray(NIM_SETVERSION, |_| {});
+}
+
+fn fill_text(target: &mut [u16], text: &str) {
+    // 마지막 칸은 끝을 알리는 0으로 남긴다.
+    let last = target.len() - 1;
+    for (place, unit) in target[..last].iter_mut().zip(text.encode_utf16()) {
+        *place = unit;
+    }
+}
+
+fn tray_event(event: u32, at: POINT) {
+    match event {
+        WM_LBUTTONDBLCLK => {
+            hide_menu();
+            show_panel();
+        }
+        NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => {
+            let just_closed = with(|app| {
+                let closed = app.menu.closed.take();
+                closed.is_some_and(|time| time.elapsed() < Duration::from_millis(400))
+            });
+            if just_closed == Some(false) {
+                show_menu(Content::Tray, Some(at));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn backup_done(result: Result<Report, String>) {
+    let Some((panel, ..)) = handles() else {
+        return;
+    };
+    // SAFETY: 조회만 한다.
+    let watching = unsafe { GetForegroundWindow() } == panel;
+    let state = with(|app| {
+        let tell = app.panel.backup.finish(result);
+        (tell && !watching, app.panel.backup.succeeded())
+    });
+    if let Some((true, good)) = state {
+        tray(NIM_MODIFY, |data| {
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = if good { NIIF_INFO } else { NIIF_WARNING };
+            let (title, text) = if good {
+                (
+                    "백업했습니다",
+                    "결과 파일은 폴더 백업 화면에서 열 수 있습니다.",
+                )
+            } else {
+                (
+                    "백업을 확인해 주세요",
+                    "폴더 백업 화면에서 자세한 내용을 볼 수 있습니다.",
+                )
+            };
+            fill_text(&mut data.szInfoTitle, title);
+            fill_text(&mut data.szInfo, text);
+        });
+    }
+}
+
+// ── 입력 ───────────────────────────────────────────────
+
+/// 키보드 입력. 처리했으면 `true`.
+fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
+    let Some((panel, menu, edit)) = handles() else {
+        return false;
+    };
+    // SAFETY: 조회만 한다.
+    let back = unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0;
+    let window = if on_panel { panel } else { menu };
+    let action = match key {
+        VK_UP | VK_DOWN => {
+            let delta = if key == VK_UP { -1 } else { 1 };
+            with(|app| {
+                if on_panel {
+                    app.panel.step(delta);
+                } else {
+                    app.menu.step(delta);
+                }
+            });
+            None
+        }
+        VK_TAB if on_panel => {
+            with(|app| app.panel.ui.tab(back));
+            None
+        }
+        VK_TAB => {
+            with(|app| app.menu.step(if back { -1 } else { 1 }));
+            None
+        }
+        VK_RETURN => with(|app| {
+            if on_panel {
+                app.panel.enter()
+            } else {
+                app.menu.ui.focus.clone()
+            }
+        })
+        .flatten(),
+        VK_SPACE => match with(|app| app.surface(window).focus.clone()).flatten() {
+            Some(action) => Some(action),
+            // 검색어를 쓰는 중이면 빈칸을 입력한다.
+            None => return false,
+        },
+        VK_APPS if on_panel => {
+            let place = with(|app| {
+                let ui = &app.panel.ui;
+                let Some(Action::Open { id, .. }) = &ui.focus else {
+                    return None;
+                };
+                let hit = ui
+                    .hits
+                    .iter()
+                    .find(|x| Some(&x.action) == ui.focus.as_ref())?;
+                let factor = ui.canvas.scale();
+                let x = (hit.area.left + 44.0) * factor;
+                Some((id.clone(), x as i32, (hit.area.bottom * factor) as i32))
+            });
+            if let Some((id, x, y)) = place.flatten() {
+                show_menu(Content::Context(id), Some(to_screen(panel, x, y)));
+            }
+            None
+        }
+        VK_ESCAPE if on_panel => {
+            let backup = with(|app| app.panel.page == Page::Backup).unwrap_or(false);
+            // SAFETY: 이 스레드의 창이다.
+            if backup {
+                Some(Action::Back)
+            } else if unsafe { GetWindowTextLengthW(edit) } > 0 {
+                let _ = unsafe { SetWindowTextW(edit, w!("")) };
+                None
+            } else {
+                Some(Action::Close)
+            }
+        }
+        VK_RIGHT if !on_panel => with(|app| app.menu.ui.focus.clone())
+            .flatten()
+            .filter(|action| matches!(action, Action::Submenu(Some(_)))),
+        VK_LEFT | VK_ESCAPE if !on_panel => {
+            let inside = with(|app| matches!(app.menu.content, Content::List(_)));
+            if inside == Some(true) {
+                Some(Action::Submenu(None))
+            } else {
+                if key == VK_ESCAPE {
+                    hide_menu();
+                }
+                None
+            }
+        }
+        _ => return false,
+    };
+    match action {
+        Some(action) => perform(action),
+        None => redraw(window),
+    }
+    true
+}
+
+fn to_screen(window: HWND, x: i32, y: i32) -> POINT {
+    let mut point = POINT { x, y };
+    // SAFETY: 이 스레드의 창이다.
+    let _ = unsafe { ClientToScreen(window, &mut point) };
+    point
+}
+
+/// 메시지에 든 좌표. 왼쪽 모니터에서는 음수가 될 수 있다.
+fn point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(lparam.0 as u16 as i16),
+        y: i32::from((lparam.0 >> 16) as u16 as i16),
+    }
+}
+
+fn high_word(wparam: WPARAM) -> u16 {
+    (wparam.0 >> 16) as u16
+}
+
+fn mouse_moved(window: HWND, at: POINT) {
+    let changed = with(|app| {
+        let factor = app.surface(window).canvas.scale();
+        let (x, y) = (at.x as f32 / factor, at.y as f32 / factor);
+        if window == app.panel.ui.hwnd && app.panel.drag(y) {
+            return true;
+        }
+        let ui = app.surface(window);
+        let action = ui.at(x, y).cloned();
+        ui.set_hover(action)
+    });
+    if changed == Some(true) {
+        redraw(window);
+    }
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: window,
+        dwHoverTime: 0,
+    };
+    // SAFETY: 구조체는 호출이 끝날 때까지 살아 있다.
+    let _ = unsafe { TrackMouseEvent(&mut track) };
+}
+
+fn action_at(window: HWND, at: POINT) -> Option<Action> {
+    with(|app| {
+        let ui = app.surface(window);
+        let factor = ui.canvas.scale();
+        ui.at(at.x as f32 / factor, at.y as f32 / factor).cloned()
+    })
+    .flatten()
+}
+
+extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let default = || unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    // 창을 만드는 동안에는 상태가 아직 없다.
+    let Some(is_panel) = with(|app| app.panel.ui.hwnd == window) else {
+        return match message {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCCALCSIZE => frame(window, message, wparam, lparam),
+            _ => default(),
+        };
+    };
+    // SAFETY: Windows가 넘긴 인자는 이 함수가 끝날 때까지 유효하다.
+    unsafe {
+        match message {
+            WM_PAINT => {
+                let again = with(|app| {
+                    if is_panel {
+                        app.panel.draw(&app.shared)
+                    } else {
+                        app.menu.draw(&app.shared)
+                    }
+                });
+                let _ = ValidateRect(Some(window), None);
+                if again == Some(true) {
+                    redraw(window);
+                }
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCCALCSIZE if is_panel => frame(window, message, wparam, lparam),
+            WM_NCHITTEST if is_panel => {
+                let hit = default();
+                if hit.0 == HTCLIENT as isize {
+                    title_hit(window, point(lparam))
+                } else {
+                    hit
+                }
+            }
+            WM_GETMINMAXINFO if is_panel => {
+                let factor = scale(window);
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize = POINT {
+                    x: (PANEL_MIN.0 * factor) as i32,
+                    y: (PANEL_MIN.1 * factor) as i32,
+                };
+                LRESULT(0)
+            }
+            WM_SIZE if is_panel => {
+                sync_edit();
+                redraw(window);
+                LRESULT(0)
+            }
+            WM_DPICHANGED if is_panel => {
+                let area = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    window,
+                    None,
+                    area.left,
+                    area.top,
+                    area.right - area.left,
+                    area.bottom - area.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                update_edit_font();
+                sync_edit();
+                redraw(window);
+                LRESULT(0)
+            }
+            WM_SETFOCUS if is_panel => {
+                let edit = with(|app| (app.panel.page == Page::Main).then_some(app.edit));
+                if let Some(edit) = edit.flatten() {
+                    let _ = SetFocus(Some(edit));
+                }
+                LRESULT(0)
+            }
+            WM_ACTIVATE if !is_panel => {
+                if wparam.0 as u16 == WA_INACTIVE as u16 {
+                    hide_menu();
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND if is_panel && high_word(wparam) == EN_CHANGE as u16 => {
+                let edit = HWND(lparam.0 as *mut _);
+                let mut text = vec![0; GetWindowTextLengthW(edit) as usize + 1];
+                let length = GetWindowTextW(edit, &mut text) as usize;
+                let query = String::from_utf16_lossy(&text[..length]);
+                with(|app| app.panel.set_query(query));
+                redraw(window);
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT if is_panel => {
+                let colors = with(|app| (app.panel.ui.theme, app.edit_brush));
+                let Some((theme, brush)) = colors else {
+                    return default();
+                };
+                let dc = HDC(wparam.0 as *mut _);
+                SetTextColor(dc, gdi_color(theme.ink));
+                SetBkColor(dc, gdi_color(theme.card));
+                LRESULT(brush.0 as isize)
+            }
+            WM_MOUSEMOVE => {
+                mouse_moved(window, point(lparam));
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                if with(|app| app.surface(window).set_hover(None)) == Some(true) {
+                    redraw(window);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN if is_panel => {
+                let at = point(lparam);
+                let factor = scale(window);
+                let (x, y) = (at.x as f32 / factor, at.y as f32 / factor);
+                if with(|app| app.panel.grab(x, y)) == Some(true) {
+                    SetCapture(window);
+                    redraw(window);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if is_panel && with(|app| app.panel.release()) == Some(true) {
+                    let _ = ReleaseCapture();
+                    redraw(window);
+                } else if let Some(action) = action_at(window, point(lparam)) {
+                    with(|app| app.surface(window).focus = None);
+                    perform(action);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP if is_panel => {
+                let at = point(lparam);
+                if let Some(Action::Open { id, .. }) = action_at(window, at) {
+                    show_menu(Content::Context(id), Some(to_screen(window, at.x, at.y)));
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let amount = f32::from(high_word(wparam) as i16) / WHEEL_DELTA as f32 * 80.0;
+                with(|app| {
+                    if is_panel {
+                        app.panel.wheel(amount);
+                    } else {
+                        app.menu.wheel(amount);
+                    }
+                });
+                // 줄이 움직였으니 마우스 아래의 줄도 다시 찾는다.
+                redraw(window);
+                let mut at = point(lparam);
+                let _ = ScreenToClient(window, &mut at);
+                let _ = PostMessageW(
+                    Some(window),
+                    WM_MOUSEMOVE,
+                    WPARAM(0),
+                    LPARAM(((at.y as u16 as isize) << 16) | at.x as u16 as isize),
+                );
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE if is_panel => {
+                apply_theme();
+                LRESULT(0)
+            }
+            WM_WAKE => {
+                let rest = with(App::receive).unwrap_or_default();
+                for event in rest {
+                    if let Event::BackupDone(result) = event {
+                        backup_done(result);
+                    }
+                }
+                redraw(window);
+                if let Some((_, menu, _)) = handles() {
+                    redraw(menu);
+                }
+                LRESULT(0)
+            }
+            WM_TRAY => {
+                let at = point(LPARAM(wparam.0 as isize));
+                tray_event(u32::from(lparam.0 as u16), at);
+                LRESULT(0)
+            }
+            WM_SHOW => {
+                show_panel();
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                if is_panel {
+                    hide_panel();
+                } else {
+                    hide_menu();
+                }
+                LRESULT(0)
+            }
+            WM_ENDSESSION if is_panel && wparam.0 != 0 => {
+                save_window();
+                LRESULT(0)
+            }
+            _ if is_panel && message == taskbar_created() => {
+                // 탐색기가 다시 시작되면 트레이 아이콘이 사라진다.
+                add_tray_icon();
+                LRESULT(0)
+            }
+            _ => default(),
+        }
+    }
+}
+
+fn taskbar_created() -> u32 {
+    thread_local! {
+        // SAFETY: 이름은 정적 문자열이다.
+        static MESSAGE: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    }
+    MESSAGE.with(|message| *message)
+}
+
+/// 제목 줄을 직접 그리기 위해 위쪽 테두리를 없앤다. 나머지 테두리는 크기를 바꾸는 데 쓴다.
+fn frame(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: 두 경우 모두 lparam은 RECT로 시작하는 구조체를 가리킨다.
+    unsafe {
+        let area = lparam.0 as *mut RECT;
+        let top = (*area).top;
+        let result = DefWindowProcW(window, message, wparam, lparam);
+        let mut class = [0; 64];
+        let length = GetClassNameW(window, &mut class) as usize;
+        if class[..length] == *PANEL_CLASS.as_wide() {
+            (*area).top = top;
+        }
+        result
+    }
+}
+
+/// 직접 그린 제목 줄에서 창을 끌고, 위쪽 끝에서 크기를 바꿀 수 있게 한다.
+fn title_hit(window: HWND, mut at: POINT) -> LRESULT {
+    // SAFETY: 이 스레드의 창이다.
+    let _ = unsafe { ScreenToClient(window, &mut at) };
+    let factor = scale(window);
+    let (x, y) = (at.x as f32 / factor, at.y as f32 / factor);
+    let width = super::canvas::client(window).right as f32 / factor;
+    let on_button = x >= width - TITLE_BUTTONS && y < 36.0
+        || with(|app| app.panel.ui.at(x, y).is_some()) == Some(true);
+    let hit = if y < 5.0 && !on_button {
+        HTTOP
+    } else if y < TITLE_HEIGHT && !on_button {
+        HTCAPTION
+    } else {
+        HTCLIENT
+    };
+    LRESULT(hit as isize)
+}

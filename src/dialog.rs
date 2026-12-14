@@ -1,21 +1,30 @@
 //! Windows 기본 알림 창과 진행 창.
 
-use std::io::Write;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use windows::{
     Win32::{
+        Foundation::HWND,
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree,
         },
         UI::{
-            Shell::{CLSID_ProgressDialog, IProgressDialog, PROGDLG_AUTOTIME, PROGDLG_NOMINIMIZE},
+            Shell::{
+                CLSID_ProgressDialog, Common::COMDLG_FILTERSPEC, FileSaveDialog, IFileSaveDialog,
+                IProgressDialog, IShellItem, PROGDLG_AUTOTIME, PROGDLG_NOMINIMIZE,
+                SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+            },
             WindowsAndMessaging::{
                 IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
                 MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
             },
         },
     },
-    core::HSTRING,
+    core::{HSTRING, w},
 };
 
 use hossam_app_manager::backup;
@@ -60,6 +69,45 @@ pub fn error(quiet: bool, text: &str) {
         let _ = writeln!(std::io::stderr(), "{text}");
     } else {
         show(text, MB_OK | MB_ICONERROR);
+    }
+}
+
+/// 저장할 파일을 고른다. 취소하면 `None`.
+pub fn save_file(owner: HWND, current: &Path, zip: bool) -> Option<PathBuf> {
+    let (name, pattern, extension) = if zip {
+        (w!("ZIP 파일"), w!("*.zip"), w!("zip"))
+    } else {
+        (w!("실행하면 풀리는 exe"), w!("*.exe"), w!("exe"))
+    };
+    // SAFETY: COM을 켠 화면 스레드에서만 부른다. 문자열은 호출이 끝날 때까지 살아 있다.
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let filter = COMDLG_FILTERSPEC {
+            pszName: name,
+            pszSpec: pattern,
+        };
+        dialog.SetFileTypes(&[filter]).ok()?;
+        dialog.SetDefaultExtension(extension).ok()?;
+        if let Some(name) = current.file_name() {
+            dialog.SetFileName(&HSTRING::from(name)).ok()?;
+        }
+        if let Some(dir) = current.parent()
+            && let Ok(dir) = SHCreateItemFromParsingName(&HSTRING::from(dir), None)
+        {
+            let dir: IShellItem = dir;
+            dialog.SetFolder(&dir).ok()?;
+        }
+        // 취소도 오류로 돌아온다.
+        dialog.Show(Some(owner)).ok()?;
+        let path = dialog
+            .GetResult()
+            .ok()?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.as_ptr().cast()));
+        text.map(PathBuf::from)
     }
 }
 

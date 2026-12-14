@@ -12,7 +12,7 @@ use hossam_app_manager::{
     store::Store,
 };
 
-use crate::{dialog, window};
+use crate::{dialog, ui};
 
 /// 사용자가 취소함.
 const CANCELLED: u8 = 1;
@@ -36,9 +36,13 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     let base = exe.parent().context("프로그램 폴더를 알 수 없습니다")?;
     let store = Store::new(base);
     match args.first().map(String::as_str) {
-        None => {
+        // --tray는 창을 열지 않고 트레이에서 시작한다.
+        None | Some("--tray") => {
+            let Some(_only) = ui::SingleInstance::claim()? else {
+                return Ok(ExitCode::SUCCESS);
+            };
             first_run(&store)?;
-            window::run()?;
+            ui::run(store, exe.clone(), args.is_empty())?;
             Ok(ExitCode::SUCCESS)
         }
         Some("--backup") => make_backup(base, &exe, &args[1..]),
@@ -91,8 +95,7 @@ fn import_pstart(store: &Store, quiet: bool) -> Result<()> {
 
 fn make_backup(base: &Path, exe: &Path, args: &[String]) -> Result<ExitCode> {
     let quiet = is_quiet(args);
-    let mut exclude = backup::default_exclude();
-    let mut empty = vec![backup::VSCODE_DATA_DIR.to_string()];
+    let mut options = backup::Options::standard(base, PathBuf::new(), None);
     let mut out_dir =
         PathBuf::from(std::env::var_os("USERPROFILE").context("사용자 폴더를 알 수 없습니다")?);
     let mut zip = false;
@@ -107,9 +110,9 @@ fn make_backup(base: &Path, exe: &Path, args: &[String]) -> Result<ExitCode> {
             "--quiet" => {}
             "--zip" => zip = true,
             "--out-dir" => out_dir = std::path::absolute(paths::expand_env(next()?))?,
-            "--exclude" => exclude.push(next()?.clone()),
-            "--include-ssh" => exclude.retain(|name| name != backup::SSH_DIR),
-            "--include-vscode-data" => empty.clear(),
+            "--exclude" => options.exclude.push(next()?.clone()),
+            "--include-ssh" => options.include_ssh(),
+            "--include-vscode-data" => options.include_vscode_data(),
             other => bail!("알 수 없는 옵션입니다: {other}"),
         }
     }
@@ -127,13 +130,8 @@ fn make_backup(base: &Path, exe: &Path, args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::from(CANCELLED));
     }
 
-    let options = backup::Options {
-        source: base.into(),
-        output: output.clone(),
-        stub: (!zip).then(|| exe.into()),
-        exclude,
-        empty,
-    };
+    options.output = output.clone();
+    options.stub = (!zip).then(|| exe.into());
     let progress = dialog::ProgressWindow::open(quiet, "앱 폴더 백업");
     let report = backup::create(&options, &mut |now| progress.update(&now))?;
     drop(progress);
@@ -212,7 +210,7 @@ fn finish(quiet: bool, text: String, report: &Report) -> ExitCode {
 }
 
 /// 알림 창이 화면을 넘지 않게 앞부분만 보여 준다.
-fn list(lines: &[String]) -> String {
+pub fn list(lines: &[String]) -> String {
     const LIMIT: usize = 15;
     let mut text = lines
         .iter()
@@ -226,6 +224,6 @@ fn list(lines: &[String]) -> String {
     text
 }
 
-fn megabytes(bytes: u64) -> String {
+pub fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
