@@ -36,6 +36,17 @@ jobs:
         run: cargo test --locked
       - name: 빌드
         run: cargo build --locked --release
+      - name: 실행 확인
+        shell: bash
+        run: |
+          mkdir -p smoke/apps smoke/out
+          cp target/release/HossamAppManager.exe smoke/apps/
+          echo ok > smoke/apps/파일.txt
+          echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"ci","version":"1"}}}}' |
+            smoke/apps/HossamAppManager.exe --mcp | grep -q list_items
+          smoke/apps/HossamAppManager.exe --backup --quiet --out-dir smoke/out
+          MSYS2_ARG_CONV_EXCL='*' smoke/out/*.exe /y "/target:$(cygpath -w smoke/back)"
+          diff -r smoke/apps/파일.txt "$(find smoke/back -name 파일.txt)"
       - name: 결과 파일 준비
         shell: bash
         run: |

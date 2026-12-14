@@ -2,10 +2,19 @@
 
 휴대용 앱을 폴더째 들고 다니며 실행하고 업데이트하는 Windows 전용 앱 실행기입니다.
 
-> [!IMPORTANT]
-> **개발 초기 단계입니다.** 앱 실행, 업데이트, 저장소 동기화, AI 제어, 폴더 백업은 동작하지만, 아직 공개 릴리스가 없습니다.
+**[최신 버전 내려받기](https://github.com/leekh4232/hossam-app-manager/releases/latest/download/hossam-app-manager-windows-x64.exe)** · [소개 페이지](https://ham.hossam.kr)
 
-## 지금 되는 기능
+## 설치
+
+1. 내려받은 exe를 휴대용 앱이 모여 있는 폴더에 넣습니다. 이름은 `HossamAppManager.exe`로 바꿔 두면 알아보기 쉽습니다.
+2. 실행합니다. 설정은 exe 옆의 `HossamAppManager.data` 폴더에 저장됩니다.
+3. 지울 때는 AI 제어의 "등록"과 설정의 "Windows에 로그인할 때 켜기"를 해제한 뒤, 프로그램을 끝내고 exe와 데이터 폴더를 지웁니다.
+
+Windows 10 이상 64비트에서 동작합니다. 코드 서명이 없어 처음 실행할 때 "Windows의 PC 보호" 창이 뜰 수 있습니다. 이 저장소의 릴리스에서 받은 파일이 맞으면 "추가 정보"를 누르고 "실행"을 선택하세요.
+
+자체 업데이트 도중 PC가 꺼져 exe가 없어졌다면, 같은 폴더의 `.old`로 끝나는 파일에서 `.old`를 지우면 이전 버전으로 돌아갑니다.
+
+## 기능
 
 - **빠른 실행:** 트레이 메뉴나 주 창에서 앱, 폴더, 사이트를 엽니다. `ㅍㄹ`처럼 초성으로도 찾습니다.
 - **항목 편집:** 앱, 폴더, 사이트를 추가하고 고칩니다. 파일이나 폴더를 창에 끌어다 놓아도 됩니다.
@@ -62,6 +71,10 @@ cargo build --release
 ```
 
 결과 파일은 `target\release\HossamAppManager.exe`입니다.
+
+## 라이선스
+
+exe에 포함된 오픈소스의 라이선스는 [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt)에 있습니다.
 
 ## 자동 빌드
 
