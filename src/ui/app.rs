@@ -311,6 +311,8 @@ struct App {
     hotkeys: Vec<Command>,
     /// 마지막 트레이 알림을 누르면 할 일.
     clicked: Option<Action>,
+    /// 고른 항목을 연달아 다시 눌렀다. 단추를 놓을 때 연다.
+    twice: bool,
     /// 화면을 닫은 뒤에 바꿀 이 프로그램의 새 버전.
     next: Option<String>,
 }
@@ -504,6 +506,7 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
             icon: HICON(icon.0),
             hotkeys: Vec::new(),
             clicked: None,
+            twice: false,
             next: None,
         };
         app.load_icons(&app.shared.list, vec![(EXE_ICON.into(), exe)]);
@@ -1742,8 +1745,15 @@ extern "system" fn window_proc(
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN if is_panel => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if is_panel => {
                 let at = point(lparam);
+                let action = action_at(window, at);
+                with(|app| {
+                    // 첫 번째 누름에 화면이 바뀌었으면 고른 항목과 다르다.
+                    app.twice = message == WM_LBUTTONDBLCLK
+                        && action.is_some()
+                        && app.panel.ui.focus == action;
+                });
                 let factor = scale(window);
                 let (x, y) = (at.x as f32 / factor, at.y as f32 / factor);
                 let grabbed =
@@ -1762,6 +1772,14 @@ extern "system" fn window_proc(
                     let _ = ReleaseCapture();
                     redraw(window);
                 } else if let Some(action) = action_at(window, point(lparam)) {
+                    let twice = with(|app| std::mem::take(&mut app.twice)) == Some(true);
+                    // 목록의 항목은 한 번 누르면 고르기만 한다.
+                    if is_panel && !twice && matches!(action, Action::Open { .. }) {
+                        with(|app| app.panel.ui.focus = Some(action));
+                        redraw(window);
+                        access::focus_changed(window);
+                        return LRESULT(0);
+                    }
                     with(|app| {
                         // 편집 화면에서는 글자를 넣던 칸이 그대로 남는다.
                         if !is_panel || app.panel.page != Page::Form {
