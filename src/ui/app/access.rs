@@ -283,6 +283,10 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
             "하루에 한 번 새 버전 확인하기".into(),
             Role::Check(settings.update_check == UpdateCheck::Daily),
         ),
+        Action::ToggleUpdateOnStartup => (
+            "켤 때 앱 모두 업데이트하기".into(),
+            Role::Check(settings.update_on_startup),
+        ),
         Action::ToggleAutoUpdate => (
             "새 버전이 나오면 묻지 않고 설치".into(),
             Role::Check(draft.is_some_and(|x| x.auto_update)),

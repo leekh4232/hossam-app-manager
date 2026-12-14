@@ -43,7 +43,7 @@ fn set_timer(wait: u32) {
     }
 }
 
-/// 마지막 확인에서 하루가 지났으면 새 버전을 찾는다.
+/// 켤 때 업데이트하기로 했거나 마지막 확인에서 하루가 지났으면 새 버전을 찾는다.
 pub fn tick() {
     if let Some((panel, ..)) = handles() {
         // SAFETY: 이 스레드의 창이다.
@@ -56,7 +56,8 @@ pub fn tick() {
             // PC의 시계를 되돌려 놓았으면 기록이 미래일 수 있다.
             time > now || now - time > DAY
         });
-        if due && app.shared.config.settings.update_check == UpdateCheck::Daily {
+        let daily = app.shared.config.settings.update_check == UpdateCheck::Daily;
+        if app.update_all || due && daily {
             app.check(true);
         }
     });
@@ -168,6 +169,15 @@ pub fn toggle_daily() {
     }));
 }
 
+/// 다음에 켤 때부터 적용한다. 끄면 아직 시작하지 않은 업데이트도 하지 않는다.
+pub fn toggle_on_startup() {
+    report(manage::change(|_, config| {
+        config.settings.update_on_startup ^= true;
+        Ok(())
+    }));
+    with(|app| app.update_all &= app.shared.config.settings.update_on_startup);
+}
+
 // ── 작업 결과 ──────────────────────────────────────────
 
 pub fn checked(id: String, result: Result<Checked, String>) {
@@ -193,8 +203,13 @@ pub fn check_done() {
         let quiet = app.panel.updates.check_done();
         // 하나도 확인하지 못했으면(인터넷 끊김 등) 다음 시간에 다시 해 본다.
         let checks = &app.panel.updates.checks;
-        if checks.values().any(Result::is_ok) {
+        let reached = checks.values().any(Result::is_ok);
+        if reached {
             app.shared.state.checked = Some(updates_page::now());
+        }
+        let all = app.update_all && quiet;
+        if all && reached {
+            app.update_all = false;
         }
         app.forget_gone();
         let saved = app.store.save_state(&app.shared.state);
@@ -202,7 +217,7 @@ pub fn check_done() {
         let apps = model::apps(&app.shared.config.items);
         let auto: Vec<String> = apps
             .into_iter()
-            .filter(|app| app.auto_update && fresh.contains(&app.id))
+            .filter(|app| (all || app.auto_update) && fresh.contains(&app.id))
             .map(|app| app.id.clone())
             .collect();
         let text = app.panel.updates.title(&app.shared.state);

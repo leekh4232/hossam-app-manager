@@ -43,6 +43,9 @@ pub struct Settings {
     pub panel_hotkey: Option<String>,
     pub menu_hotkey: Option<String>,
     pub update_check: UpdateCheck,
+    /// 켤 때 새 버전을 찾아 등록된 앱을 모두 업데이트한다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub update_on_startup: bool,
     pub ai: Ai,
 }
 
@@ -97,6 +100,7 @@ impl Default for Settings {
             // Win+Alt+M은 Windows 게임 바가 마이크를 켜고 끌 때 쓴다.
             menu_hotkey: Some("Win+Alt+O".into()),
             update_check: UpdateCheck::default(),
+            update_on_startup: false,
             ai: Ai::default(),
         }
     }

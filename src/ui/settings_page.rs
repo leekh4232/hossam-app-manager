@@ -70,6 +70,13 @@ impl SettingsPage {
                 warn: false,
                 action: Action::ToggleDaily,
             },
+            Choice {
+                title: "켤 때 앱 모두 업데이트하기",
+                detail: "묻지 않고 설치하고, 쓰고 있는 앱은 건너뜁니다",
+                on: settings.update_on_startup,
+                warn: false,
+                action: Action::ToggleUpdateOnStartup,
+            },
         ];
         let bottom = widgets::choices(ui, width, start + 32.0, false, items);
 

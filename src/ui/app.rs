@@ -177,6 +177,7 @@ pub enum Action {
     ToggleShowPanel,
     OpenData,
     ToggleDaily,
+    ToggleUpdateOnStartup,
     ToggleAutoUpdate,
     ShowUpdates,
     CheckUpdates,
@@ -313,6 +314,8 @@ struct App {
     clicked: Option<Action>,
     /// 고른 항목을 연달아 다시 눌렀다. 단추를 놓을 때 연다.
     twice: bool,
+    /// 켤 때 하기로 한 업데이트가 남아 있다.
+    update_all: bool,
     /// 화면을 닫은 뒤에 바꿀 이 프로그램의 새 버전.
     next: Option<String>,
 }
@@ -474,6 +477,8 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
         };
         let gfx = Gfx::new()?;
         let theme = Theme::system();
+        // 자체 업데이트로 다시 켜졌으면 다른 앱은 방금 업데이트했다.
+        let update_all = config.settings.update_on_startup && start != Start::Updated;
         let backup = BackupPage::new(store.base(), &exe);
         let updates = UpdatesPage::new(store.base());
         let app = App {
@@ -507,6 +512,7 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
             hotkeys: Vec::new(),
             clicked: None,
             twice: false,
+            update_all,
             next: None,
         };
         app.load_icons(&app.shared.list, vec![(EXE_ICON.into(), exe)]);
@@ -823,6 +829,7 @@ fn perform(action: Action) {
             }
         }
         Action::ToggleDaily => updates::toggle_daily(),
+        Action::ToggleUpdateOnStartup => updates::toggle_on_startup(),
         Action::ToggleAutoUpdate => manage::draft(|draft| draft.auto_update ^= true),
         Action::ShowUpdates => updates::show(),
         Action::CheckUpdates => updates::check(),
