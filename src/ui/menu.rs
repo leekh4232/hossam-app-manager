@@ -1,10 +1,15 @@
 //! 트레이 메뉴와 오른쪽 클릭 메뉴.
 
-use std::{rc::Rc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
+};
 
 use hossam_app_manager::{
     catalog::{Entry, Kind},
     model::OpenWith,
+    sync::Mode,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -24,7 +29,8 @@ pub enum Content {
     List(Kind),
     Context(String),
     /// 저장소 표의 한 줄.
-    Repo(usize),
+    /// 동기화할 수 있으면 저장소의 위치도 있다.
+    Repo(usize, Option<PathBuf>),
 }
 
 pub struct Menu {
@@ -110,9 +116,9 @@ impl Menu {
                 width = 230.0;
                 (context_rows(shared, id), Vec::new())
             }
-            Content::Repo(index) => {
+            Content::Repo(index, path) => {
                 width = 230.0;
-                (repo_rows(*index), Vec::new())
+                (repo_rows(shared, *index, path.as_deref()), Vec::new())
             }
         };
         self.content = content;
@@ -288,14 +294,31 @@ fn list_rows(shared: &Shared, kind: Kind) -> (Vec<Row>, Vec<Row>) {
     (rows, vec![back])
 }
 
-fn repo_rows(index: usize) -> Vec<Row> {
+fn repo_rows(shared: &Shared, index: usize, path: Option<&Path>) -> Vec<Row> {
     let open = |way: OpenWith| Action::OpenRepo(index, way);
-    vec![
+    let mut rows = vec![
         command(glyph::CODE, "VS Code로 열기", open(OpenWith::VsCode)),
         command(glyph::FOLDER, "탐색기로 열기", open(OpenWith::Explorer)),
         command(glyph::TERMINAL, "터미널로 열기", open(OpenWith::Terminal)),
         command(glyph::GLOBE, "웹 페이지 열기", Action::OpenRepoPage(index)),
-    ]
+    ];
+    if let Some(path) = path {
+        let sync = |mode: Mode| Action::SyncRepo(path.into(), mode);
+        rows.push(Row::Line);
+        rows.push(command(glyph::UPDATE, "동기화", sync(Mode::Sync)));
+        rows.push(command(glyph::DOWN, "받기만", sync(Mode::Pull)));
+    }
+    // 충돌처럼 여기서 풀지 못하는 일은 전용 프로그램에서 한다.
+    let mut apps = shared.list.iter().filter(|x| x.kind == Kind::App);
+    if let Some(app) = apps.find(|app| app.target.to_lowercase().contains("hossam-repo-sync")) {
+        let open = Action::Open {
+            id: app.id.clone(),
+            tile: false,
+        };
+        rows.push(Row::Line);
+        rows.push(command(glyph::WINDOW, "hossam-repo-sync 열기", open));
+    }
+    rows
 }
 
 fn context_rows(shared: &Shared, id: &str) -> Vec<Row> {

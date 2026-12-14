@@ -28,6 +28,7 @@ use hossam_app_manager::{
     model::{Browser, Config, Installed, OpenWith, State},
     paths, selfupdate,
     store::Store,
+    sync::Mode,
     update::Checked,
 };
 use windows::{
@@ -83,7 +84,7 @@ use super::{
     icons::{self, Pixels},
     menu::{Content, Menu},
     panel::{Page, Panel, TITLE_BUTTONS, TITLE_HEIGHT},
-    repos_page::News,
+    repos_page::{Load, News},
     settings_page::SettingsPage,
     surface::Surface,
     theme::Theme,
@@ -185,6 +186,11 @@ pub enum Action {
     Fetch,
     /// 저장소 표의 줄.
     Repo(usize),
+    /// 표에 있는 저장소를 모두 동기화한다.
+    Sync,
+    /// 그사이 표가 바뀌어도 다른 저장소를 고치지 않게 위치로 가리킨다.
+    SyncRepo(PathBuf, Mode),
+    StopSync,
     OpenRepo(usize, OpenWith),
     OpenRepoPage(usize),
 }
@@ -218,6 +224,9 @@ pub enum Event {
     /// 다시 시작해서 바꿀 이 프로그램의 새 버전.
     InstallDone(Option<String>),
     Repos(usize, News),
+    /// 저장소를 다 읽었으니 동기화할지 묻는다.
+    AskSync(usize),
+    SyncDone,
     /// 화면 읽기 프로그램에서 누른 동작.
     Press(Action),
 }
@@ -766,7 +775,12 @@ fn perform(action: Action) {
         Action::Revert(id) => updates::revert(&id),
         Action::OpenPage(id) => updates::open_page(&id),
         Action::ShowRepos(id) => updates::show_repos(&id),
-        Action::Fetch => updates::fetch(),
+        Action::Fetch => updates::load(Load::Fetch),
+        Action::Sync => updates::load(Load::Sync),
+        Action::SyncRepo(path, mode) => updates::start_sync(&[path], mode),
+        Action::StopSync => {
+            with(|app| app.panel.repos.stop());
+        }
         Action::Repo(index) => updates::open_repo(index, OpenWith::VsCode),
         Action::OpenRepo(index, way) => updates::open_repo(index, way),
         Action::OpenRepoPage(index) => updates::open_repo_page(index),
@@ -843,8 +857,14 @@ fn quit() {
     {
         return;
     }
+    let syncing = with(|app| app.panel.repos.syncing()).unwrap_or(false);
+    if syncing && !dialog::confirm("저장소를 동기화하는 중입니다.\n\n중지하고 종료할까요?")
+    {
+        return;
+    }
     save_window();
     with(|app| {
+        app.panel.repos.stop_and_wait();
         app.panel.backup.stop_and_wait();
         app.panel.updates.stop_and_wait();
     });
@@ -1449,7 +1469,10 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
 fn context(action: &Action) -> Option<Content> {
     match action {
         Action::Open { id, .. } => Some(Content::Context(id.clone())),
-        Action::Repo(index) => Some(Content::Repo(*index)),
+        Action::Repo(index) => {
+            let path = with(|app| app.panel.repos.target(*index).map(Path::to_path_buf));
+            Some(Content::Repo(*index, path.flatten()))
+        }
         _ => None,
     }
 }
@@ -1718,6 +1741,8 @@ extern "system" fn window_proc(
                         Event::Installed(id, outcome) => updates::installed(id, outcome),
                         Event::Reverted(id, result) => updates::reverted(id, result),
                         Event::InstallDone(ready) => updates::install_done(ready),
+                        Event::AskSync(round) => updates::ask_sync(round),
+                        Event::SyncDone => updates::sync_done(),
                         Event::Press(action) => perform(action),
                         _ => {}
                     }

@@ -44,6 +44,11 @@ pub struct Status {
 }
 
 impl Status {
+    /// 충돌했거나 끝내지 않은 작업이 있다. 더 건드리면 안 된다.
+    pub fn broken(&self) -> bool {
+        self.conflicts > 0 || self.unfinished.is_some()
+    }
+
     /// 사용자가 손봐야 하는 이유. 없으면 `None`.
     pub fn problem(&self) -> Option<String> {
         if self.conflicts > 0 {
@@ -114,10 +119,12 @@ pub fn name(home: &Path, path: &Path) -> String {
     }
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         // 다른 곳에서 커밋하는 중이면 방해하지 않게 잠그지 않고 읽는다.
         .args(["--no-optional-locks", "-c", "core.quotepath=false"])
+        // 연결이 끊긴 채 1분이 지나면 포기한다.
+        .args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"])
         .args(args)
         .current_dir(repo)
         // 비밀번호를 물으면서 멈춰 있지 않게 한다. 저장된 로그인 정보만 쓴다.
@@ -129,11 +136,24 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .output()
         .context("git을 실행하지 못했습니다. Git for Windows가 설치되어 있어야 합니다.")?;
     if !output.status.success() {
-        let text = String::from_utf8_lossy(&output.stderr);
-        let line = text.lines().map(str::trim).find(|line| !line.is_empty());
-        bail!("{}", line.unwrap_or("git이 실패했습니다"));
+        bail!("{}", reason(&String::from_utf8_lossy(&output.stderr)));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// git이 남긴 여러 줄에서 실패한 이유를 고른다.
+fn reason(text: &str) -> &str {
+    if text.contains("[rejected]") {
+        return "그사이 원격이 바뀌었습니다. 다시 동기화해 주세요";
+    }
+    if text.contains("terminal prompts disabled") || text.contains("Authentication failed") {
+        return "로그인이 필요합니다. 터미널에서 git pull을 한 번 실행해 로그인해 주세요";
+    }
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let marks = ["fatal:", "error:", "! ["];
+    let marked = |line: &&str| marks.iter().any(|mark| line.starts_with(mark));
+    let line = lines.clone().find(marked).or_else(|| lines.next());
+    line.unwrap_or("git이 실패했습니다")
 }
 
 pub fn status(repo: &Path) -> Result<Status> {
@@ -185,7 +205,7 @@ fn parse(text: &str) -> Status {
     status
 }
 
-fn unfinished(repo: &Path) -> Option<&'static str> {
+pub(crate) fn unfinished(repo: &Path) -> Option<&'static str> {
     let mut dir = repo.join(".git");
     // 서브모듈과 worktree에서는 실제 위치를 적은 파일이다.
     if dir.is_file() {

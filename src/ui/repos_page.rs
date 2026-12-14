@@ -1,13 +1,19 @@
-//! 주 창의 저장소 표. 폴더 안의 git 저장소를 한눈에 본다.
+//! 주 창의 저장소 표. 폴더 안의 git 저장소를 한눈에 보고 동기화한다.
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
 
-use hossam_app_manager::git::{self, Repo, Status};
+use hossam_app_manager::{
+    git::{self, Repo, Status},
+    sync::{self, Grade, Mode, Outcome, Stop},
+};
 
 use super::{
     app::{Action, Event, Notifier},
@@ -20,6 +26,8 @@ use super::{
 const ROW: f32 = 50.0;
 const TOP: f32 = 146.0;
 const WORKERS: usize = 8;
+/// 동시에 동기화하는 저장소의 수.
+const SYNC_WORKERS: usize = 4;
 
 #[derive(Default)]
 pub struct ReposPage {
@@ -27,27 +35,56 @@ pub struct ReposPage {
     name: String,
     home: PathBuf,
     pub repos: Vec<Repo>,
-    /// 원격을 확인하지 못한 저장소와 이유.
-    failed: HashMap<usize, String>,
+    /// 원격을 확인하지 못한 이유나 동기화한 결과. 경고면 `true`.
+    notes: HashMap<usize, (String, bool)>,
+    /// 동기화하는 중이면 중지하는 신호.
+    syncing: Option<Arc<Stop>>,
+    /// 이번 동기화에서 건너뛴 저장소의 개수.
+    skipped: usize,
+    /// 마지막 동기화의 결과.
+    result: String,
+    /// 동기화한 결과를 사용자가 아직 보지 않았다.
+    unseen: bool,
     /// 아직 저장소를 찾는 중이다.
     finding: bool,
     /// 아직 읽지 않은 저장소의 개수.
     left: usize,
+    /// 읽거나 동기화할 저장소의 개수.
+    total: usize,
     fetching: bool,
     /// 지금 작업의 번호. 앞서 시작한 작업이 늦게 보낸 결과를 버린다.
     round: usize,
     pub scroll: Scroll,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Load {
+    Show,
+    /// 원격의 새 커밋도 확인한다.
+    Fetch,
+    /// 다 읽으면 동기화할지 묻는다.
+    Sync,
+}
+
 pub enum News {
     Found(Vec<Repo>),
     /// 저장소의 자리, 상태, 원격을 확인하지 못한 이유.
     Read(usize, Result<Status, String>, Option<String>),
+    Started(usize),
+    Synced(usize, Outcome, Result<Status, String>),
 }
 
 impl ReposPage {
     pub fn open(&mut self, id: &str, name: &str, home: PathBuf, notifier: Notifier) {
-        if self.id != id || self.home != home {
+        // 동기화하는 중이면 다른 폴더를 골라도 진행 상황을 보여 준다.
+        if self.syncing.is_some() {
+            return;
+        }
+        let same = self.id == id && self.home == home;
+        if same && std::mem::take(&mut self.unseen) {
+            return;
+        }
+        if !same {
             *self = Self {
                 id: id.into(),
                 home,
@@ -56,11 +93,15 @@ impl ReposPage {
             };
         }
         self.name = name.into();
-        self.load(false, notifier);
+        self.load(Load::Show, notifier);
     }
 
-    /// `fetch`면 원격의 새 커밋도 확인한다.
-    pub fn load(&mut self, fetch: bool, notifier: Notifier) {
+    pub fn load(&mut self, load: Load, notifier: Notifier) {
+        if self.syncing.is_some() {
+            return;
+        }
+        let fetch = load == Load::Fetch;
+        self.result.clear();
         self.round += 1;
         self.finding = true;
         self.fetching = fetch;
@@ -92,7 +133,115 @@ impl ReposPage {
                     scope.spawn(work);
                 }
             });
+            if load == Load::Sync {
+                notifier.send(Event::AskSync(round));
+            }
         });
+    }
+
+    /// 아직 이 작업을 하는 중인가. 그사이 다시 읽기 시작했으면 앞의 물음을 버린다.
+    pub fn is_round(&self, round: usize) -> bool {
+        round == self.round
+    }
+
+    /// 동기화할 수 있는 저장소와, 그중에서 새로 커밋할 저장소의 이름과 파일 수.
+    pub fn plan(&self) -> (Vec<PathBuf>, Vec<(String, usize)>) {
+        let paths = self.repos.iter().map(|repo| repo.path.clone()).collect();
+        let dirty = self.repos.iter().filter_map(|repo| {
+            let status = repo.status.as_ref()?.as_ref().ok()?;
+            let ready = status.problem().is_none() && status.changes > 0;
+            ready.then(|| (repo.name.clone(), status.changes))
+        });
+        (paths, dirty.collect())
+    }
+
+    /// 저장소 여러 개를 함께 동기화한다.
+    pub fn sync(&mut self, paths: &[PathBuf], mode: Mode, message: String, notifier: Notifier) {
+        if self.busy() {
+            return;
+        }
+        let repos = self.repos.iter().enumerate();
+        let jobs: Vec<(usize, PathBuf)> = repos
+            .filter(|(_, repo)| paths.contains(&repo.path))
+            .map(|(index, repo)| (index, repo.path.clone()))
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        self.round += 1;
+        self.left = jobs.len();
+        self.total = jobs.len();
+        self.skipped = 0;
+        self.notes.clear();
+        self.result.clear();
+        let stop = Arc::new(Stop::default());
+        self.syncing = Some(stop.clone());
+        let round = self.round;
+        thread::spawn(move || {
+            let next = AtomicUsize::new(0);
+            let work = || {
+                while !stop.stopped() {
+                    let Some((index, path)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    notifier.send(Event::Repos(round, News::Started(*index)));
+                    let outcome = sync::sync(path, mode, &message, &stop);
+                    let status = git::status(path).map_err(|error| format!("{error:#}"));
+                    let news = News::Synced(*index, outcome, status);
+                    notifier.send(Event::Repos(round, news));
+                }
+            };
+            thread::scope(|scope| {
+                for _ in 0..SYNC_WORKERS.min(jobs.len()) {
+                    scope.spawn(work);
+                }
+            });
+            notifier.send(Event::SyncDone);
+        });
+    }
+
+    pub fn syncing(&self) -> bool {
+        self.syncing.is_some()
+    }
+
+    pub fn stop(&self) {
+        if let Some(stop) = &self.syncing {
+            stop.stop();
+        }
+    }
+
+    /// 프로그램을 끝내기 전에 부른다. 병합이나 커밋을 하는 중이면 마칠 때까지 기다린다.
+    pub fn stop_and_wait(&self) {
+        if let Some(stop) = &self.syncing {
+            stop.wait();
+        }
+    }
+
+    /// 동기화를 마쳤을 때 부른다. 결과를 알리는 글과, 확인할 저장소가 있는지를 돌려준다.
+    pub fn synced(&mut self, seen: bool) -> (String, bool) {
+        let stopped = self.syncing.take().is_some_and(|stop| stop.stopped());
+        let rest = std::mem::take(&mut self.left);
+        self.unseen = !seen;
+        let bad = self.notes.values().filter(|note| note.1).count();
+        let good = self.notes.len() - bad - self.skipped;
+        let mut text = if stopped {
+            format!("중지함, 완료 {good}개")
+        } else {
+            format!("동기화 완료 {good}개")
+        };
+        for (name, count) in [("확인 필요", bad), ("건너뜀", self.skipped), ("남음", rest)]
+        {
+            if count > 0 {
+                text += &format!(", {name} {count}개");
+            }
+        }
+        // 확인할 저장소가 화면 밖에 있으면 놓치기 쉽다.
+        let first = self.notes.iter().filter(|(_, note)| note.1);
+        if let Some(index) = first.map(|(index, _)| *index).min() {
+            self.scroll.reveal(ROW * index as f32, ROW);
+        }
+        self.result.clone_from(&text);
+        (text, bad > 0)
     }
 
     pub fn receive(&mut self, round: usize, news: News) {
@@ -107,14 +256,28 @@ impl ReposPage {
                     repo.status = old.and_then(|old| old.status.take());
                 }
                 self.left = repos.len();
+                self.total = repos.len();
                 self.repos = repos;
                 self.finding = false;
-                self.failed.clear();
+                self.notes.clear();
             }
             News::Read(index, status, error) => {
                 self.left -= 1;
                 self.repos[index].status = Some(status);
-                self.failed.extend(error.map(|error| (index, error)));
+                let text = |error| format!("원격을 확인하지 못했습니다: {error}");
+                let note = error.map(|error| (index, (text(error), true)));
+                self.notes.extend(note);
+            }
+            News::Started(index) => {
+                let note = ("동기화하는 중".into(), false);
+                self.notes.insert(index, note);
+            }
+            News::Synced(index, outcome, status) => {
+                self.left -= 1;
+                self.repos[index].status = Some(status);
+                self.skipped += usize::from(outcome.grade == Grade::Skipped);
+                let warn = outcome.grade == Grade::Trouble;
+                self.notes.insert(index, (outcome.text, warn));
             }
         }
     }
@@ -125,15 +288,14 @@ impl ReposPage {
 
     /// 이름 아래의 작은 글과, 그 글이 문제를 알리는지.
     fn note(&self, index: usize) -> (String, bool) {
+        if let Some((text, warn)) = self.notes.get(&index) {
+            return (first_line(text), *warn);
+        }
         let status = match &self.repos[index].status {
             None => return ("읽는 중".into(), false),
             Some(Err(error)) => return (first_line(error), true),
             Some(Ok(status)) => status,
         };
-        if let Some(error) = self.failed.get(&index) {
-            let text = format!("원격을 확인하지 못했습니다: {}", first_line(error));
-            return (text, true);
-        }
         if let Some(text) = status.problem() {
             return (text, true);
         }
@@ -170,15 +332,25 @@ impl ReposPage {
         if self.finding {
             return "저장소를 찾는 중".into();
         }
-        let total = self.repos.len();
+        let total = self.total;
         if self.left > 0 {
-            let text = if self.fetching {
+            let text = if let Some(stop) = &self.syncing {
+                if stop.stopped() {
+                    "하던 일을 마치는 중"
+                } else {
+                    "동기화하는 중"
+                }
+            } else if self.fetching {
                 "원격을 확인하는 중"
             } else {
                 "상태를 읽는 중"
             };
             return format!("{text}, {} / {total}", total - self.left);
         }
+        if !self.result.is_empty() {
+            return self.result.clone();
+        }
+        let total = self.repos.len();
         let count = |f: fn(&Status) -> bool| {
             let status = self.repos.iter().filter_map(|repo| repo.status.as_ref());
             status.filter(|x| x.as_ref().is_ok_and(f)).count()
@@ -233,9 +405,17 @@ impl ReposPage {
         ui.clip(None);
         self.scroll.draw(ui, width);
 
-        let fetch = [("원격 확인", true, Action::Fetch)];
-        let shown = !self.busy() && !self.repos.is_empty();
-        let buttons = if shown { &fetch[..] } else { &[] };
+        let idle = [
+            ("동기화", true, Action::Sync),
+            ("원격 확인", false, Action::Fetch),
+        ];
+        let stop = [("중지", false, Action::StopSync)];
+        let buttons = match &self.syncing {
+            Some(stop) if stop.stopped() => &[],
+            Some(_) => &stop[..],
+            None if self.busy() || self.repos.is_empty() => &[],
+            None => &idle[..],
+        };
         let note = self.summary();
         widgets::footer(ui, width, height, (&note, theme.sub), buttons);
     }
@@ -279,6 +459,14 @@ impl ReposPage {
         (0..self.repos.len())
             .map(|index| (ROW * index as f32, ROW, Action::Repo(index)))
             .collect()
+    }
+}
+
+impl ReposPage {
+    /// 오른쪽 메뉴에서 동기화할 저장소. 다른 일을 하는 중이면 없다.
+    pub fn target(&self, index: usize) -> Option<&Path> {
+        let repo = self.repos.get(index).filter(|_| !self.busy())?;
+        Some(&repo.path)
     }
 }
 

@@ -7,6 +7,7 @@ use hossam_app_manager::{
     edit, git, install, launch,
     model::{self, OpenWith, UpdateCheck},
     paths, selfupdate,
+    sync::{self, Mode},
     update::{self, Checked},
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -16,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::{
     super::{
         panel::Page,
+        repos_page::Load,
         updates_page::{self, Note, Outcome},
     },
     Action, App, access, balloon, handles, manage, report, save_window, show_panel, sync_edits,
@@ -340,6 +342,7 @@ pub fn install_done(ready: Option<String>) {
         save_window();
         with(|app| {
             app.panel.updates.install_done();
+            app.panel.repos.stop_and_wait();
             app.next = ready;
         });
         // SAFETY: 메시지 루프를 끝낸다. 남은 일은 commands가 한다.
@@ -396,8 +399,65 @@ pub fn show_repos(id: &str) {
     }
 }
 
-pub fn fetch() {
-    with(|app| app.panel.repos.load(true, app.notifier.clone()));
+pub fn load(load: Load) {
+    with(|app| app.panel.repos.load(load, app.notifier.clone()));
+}
+
+/// 저장소를 모두 동기화한다. 새로 커밋할 것이 있으면 먼저 묻는다.
+pub fn ask_sync(round: usize) {
+    const SHOWN: usize = 10;
+    let plan = with(|app| {
+        let page = &app.panel.repos;
+        page.is_round(round).then(|| page.plan())
+    });
+    let Some((paths, dirty)) = plan.flatten() else {
+        return;
+    };
+    if !dirty.is_empty() {
+        let mut list: Vec<String> = dirty
+            .iter()
+            .take(SHOWN)
+            .map(|(name, count)| format!("- {name}: 파일 {count}개"))
+            .collect();
+        if dirty.len() > SHOWN {
+            list.push(format!("- 그 밖의 저장소 {}개", dirty.len() - SHOWN));
+        }
+        let text = format!(
+            "저장소 {}개의 바뀐 파일을 모두 커밋해 원격에 올릴까요?\n\n{}\n\n커밋 메시지: {}\n\n\
+             메시지를 직접 쓰려면 먼저 커밋한 뒤에 동기화하세요.",
+            dirty.len(),
+            list.join("\n"),
+            sync::message(),
+        );
+        if !dialog::confirm(&text) {
+            return;
+        }
+    }
+    start_sync(&paths, Mode::Sync);
+}
+
+pub fn start_sync(paths: &[PathBuf], mode: Mode) {
+    with(|app| {
+        let notifier = app.notifier.clone();
+        let page = &mut app.panel.repos;
+        page.sync(paths, mode, sync::message(), notifier);
+    });
+}
+
+pub fn sync_done() {
+    let seen = watching();
+    let Some((text, bad, id)) = with(|app| {
+        let seen = seen && app.panel.page == Page::Repos;
+        let (text, bad) = app.panel.repos.synced(seen);
+        (text, bad, app.panel.repos.id.clone())
+    }) else {
+        return;
+    };
+    access::announce(&text);
+    if !seen {
+        let note = "누르면 저장소 표를 봅니다.";
+        balloon(!bad, &text, note, Action::ShowRepos(id));
+    }
 }
 
 /// 저장소 하나를 연다.

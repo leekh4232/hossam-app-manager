@@ -17,4 +17,5 @@ pub mod pstart;
 pub mod selfupdate;
 pub mod shortcut;
 pub mod store;
+pub mod sync;
 pub mod update;

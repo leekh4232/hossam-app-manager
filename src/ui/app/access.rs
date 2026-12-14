@@ -12,6 +12,7 @@ use hossam_app_manager::{
     autostart::Registered,
     catalog::Kind,
     model::{Browser, OpenWith, UpdateCheck},
+    sync::Mode,
 };
 use windows::{
     Win32::{
@@ -315,6 +316,10 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
         Action::StopUpdate => button("업데이트 중지"),
         Action::ShowRepos(_) => button("저장소 표 보기"),
         Action::Fetch => button("원격 확인"),
+        Action::Sync => button("모두 동기화"),
+        Action::SyncRepo(_, Mode::Sync) => button("동기화"),
+        Action::SyncRepo(_, Mode::Pull) => button("받기만"),
+        Action::StopSync => button("동기화 중지"),
         Action::OpenRepoPage(_) => button("웹 페이지 열기"),
         Action::Add(kind) => button(match kind {
             Kind::App => "앱 추가",
