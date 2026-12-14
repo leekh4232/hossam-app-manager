@@ -341,7 +341,7 @@ exe 옆에 `HossamAppManager.data` 폴더를 두고 파일을 나눕니다.
   "version": 1,
   "settings": {
     "panelHotkey": "Win+Alt+P",
-    "menuHotkey": "Win+Alt+M",
+    "menuHotkey": "Win+Alt+O",
     "showPanelOnStartup": true,
     "updateCheck": "daily",
     "ai": { "enabled": true, "list": "allow", "open": "allow", "close": "ask", "update": "ask", "edit": "ask" }

@@ -121,7 +121,7 @@ mod tests {
 
         // 직전 내용이 백업에 남는다.
         let previous = fs::read_to_string(store.data_dir().join("backup/apps.json")).unwrap();
-        assert!(previous.contains("Win+Alt+M"));
+        assert!(previous.contains("Win+Alt+O"));
         assert!(!store.data_dir().join("apps.json.tmp").exists());
     }
 

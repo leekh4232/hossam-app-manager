@@ -94,7 +94,8 @@ impl Default for Settings {
         Self {
             show_panel_on_startup: true,
             panel_hotkey: Some("Win+Alt+P".into()),
-            menu_hotkey: Some("Win+Alt+M".into()),
+            // Win+Alt+M은 Windows 게임 바가 마이크를 켜고 끌 때 쓴다.
+            menu_hotkey: Some("Win+Alt+O".into()),
             update_check: UpdateCheck::default(),
             ai: Ai::default(),
         }
