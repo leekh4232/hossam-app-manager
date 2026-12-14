@@ -108,11 +108,12 @@ pub fn blocks(target: &Target, running: &Path) -> bool {
     let Some(dir) = target.exe.parent() else {
         return false;
     };
-    let flat = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let Ok(rest) = flat(running).strip_prefix(flat(dir)).map(Path::to_path_buf) else {
+    let Some(root) = running.ancestors().skip(1).find(|x| same_path(x, dir)) else {
         return false;
     };
-    !rest.starts_with("data")
+    let rest = running.strip_prefix(root).unwrap_or(running);
+    let first = rest.components().next();
+    !first.is_some_and(|x| x.as_os_str().eq_ignore_ascii_case("data"))
 }
 
 pub fn busy(target: &Target) -> bool {

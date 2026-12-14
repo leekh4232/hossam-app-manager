@@ -695,10 +695,7 @@ fn run(request: Request, before: Option<Draft>, job: Job) {
 const BUSY: &str = "다른 업데이트 작업을 하는 중입니다. 끝난 뒤에 다시 하세요.";
 
 fn describe(entries: Vec<(Entry, String, Option<String>)>) -> Done {
-    let running: HashSet<String> = exe::running()
-        .into_iter()
-        .map(|(_, path)| path.to_string_lossy().to_lowercase())
-        .collect();
+    let running = exe::running();
     let list: Vec<Value> = entries
         .iter()
         .map(|(entry, target, new)| {
@@ -719,7 +716,9 @@ fn describe(entries: Vec<(Entry, String, Option<String>)>) -> Done {
                 item["missing"] = true.into();
             }
             if entry.kind == Kind::App {
-                item["running"] = running.contains(&target.to_lowercase()).into();
+                let path = Path::new(target);
+                let on = running.iter().any(|(_, x)| exe::same_path(x, path));
+                item["running"] = on.into();
                 if let Some(version) = exe::version(Path::new(target)) {
                     item["version"] = version.into();
                 }

@@ -1,7 +1,8 @@
 //! exe의 버전과 서명, 실행 중인 프로그램.
 
 use std::{
-    ffi::c_void,
+    ffi::{OsStr, c_void},
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -179,8 +180,18 @@ pub fn image(id: u32) -> Option<PathBuf> {
     Some(String::from_utf16_lossy(&buffer[..length as usize]).into())
 }
 
+/// 같은 파일이나 폴더인가. `subst` 드라이브나 연결 폴더로 다르게 적힌 경로도 알아본다.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    let flat = |path: &OsStr| path.to_string_lossy().to_lowercase();
+    if flat(a.as_os_str()) == flat(b.as_os_str()) {
+        return true;
+    }
+    // 실행 중인 모든 프로그램과 비교하므로, 이름이 같을 때만 디스크를 읽는다.
+    if a.file_name().map(flat) != b.file_name().map(flat) {
+        return false;
+    }
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    real(a).is_some_and(|a| real(b) == Some(a))
 }
 
 /// 실행 중인 앱의 창을 맨 위로 올린다. 창이 없으면 `false`.
@@ -271,6 +282,24 @@ mod tests {
         assert!(newer("12.32", "8.01"));
         assert!(!newer("v0.2.0", "0.2.0.0"));
         assert!(!newer("1.8.6", "1.9.3"));
+    }
+
+    #[test]
+    fn 연결_폴더로_적힌_경로도_같은_파일로_본다() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        fs::create_dir(&real).unwrap();
+        for name in ["a.exe", "b.exe"] {
+            fs::write(real.join(name), name).unwrap();
+        }
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output();
+        assert!(made.unwrap().status.success());
+        assert!(same_path(&real.join("a.exe"), &link.join("A.EXE")));
+        assert!(!same_path(&real.join("a.exe"), &link.join("b.exe")));
+        assert!(!same_path(&real.join("none.exe"), &link.join("none.exe")));
     }
 
     #[test]
