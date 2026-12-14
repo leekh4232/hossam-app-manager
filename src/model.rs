@@ -1,0 +1,196 @@
+//! `apps.json`과 `state.json`의 형식.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+/// 저장 형식의 버전. 옛 파일을 읽을 수 없게 바뀔 때만 올린다.
+pub const FORMAT_VERSION: u32 = 1;
+
+// 손으로 고치다 낸 오타를 조용히 버리면 다음 저장 때 그 값이 사라진다.
+// 그래서 모르는 이름은 무시하지 않고 오류로 알린다(deny_unknown_fields).
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    #[serde(default)]
+    pub settings: Settings,
+    #[serde(default)]
+    pub items: Vec<Item>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: FORMAT_VERSION,
+            settings: Settings::default(),
+            items: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct Settings {
+    pub show_panel_on_startup: bool,
+    pub panel_hotkey: Option<String>,
+    pub menu_hotkey: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            show_panel_on_startup: true,
+            panel_hotkey: Some("Win+Alt+P".into()),
+            menu_hotkey: Some("Win+Alt+M".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Item {
+    App(App),
+    Group(Group),
+    Separator,
+}
+
+/// 실행할 대상. 프로그램뿐 아니라 폴더와 문서도 여기에 담는다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct App {
+    /// `state.json`과 MCP가 앱을 가리키는 이름. 만든 뒤에는 바꾸지 않는다.
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub args: String,
+    /// 비어 있으면 대상 파일이 있는 폴더에서 실행한다.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub work_dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub website: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub run_on_startup: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_from_tray: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Group {
+    pub name: String,
+    #[serde(default)]
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct State {
+    pub version: u32,
+    #[serde(default)]
+    pub apps: BTreeMap<String, AppState>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            version: FORMAT_VERSION,
+            apps: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct AppState {
+    pub run_count: u64,
+    /// 현지 시각, `2026-12-11T11:01:17` 형식.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// 그룹 안쪽까지 모든 앱을 화면 순서대로 돌려준다.
+pub fn apps(items: &[Item]) -> Vec<&App> {
+    let mut found = Vec::new();
+    for item in items {
+        match item {
+            Item::App(app) => found.push(app),
+            Item::Group(group) => found.extend(apps(&group.items)),
+            Item::Separator => {}
+        }
+    }
+    found
+}
+
+/// 이름으로 id를 만든다. 이미 쓰인 id면 뒤에 번호를 붙인다.
+pub fn unique_id(name: &str, used: &mut HashSet<String>) -> String {
+    let mut base = String::new();
+    for ch in name.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            base.push(ch);
+        } else if !base.is_empty() && !base.ends_with('-') {
+            base.push('-');
+        }
+    }
+    let base = match base.trim_end_matches('-') {
+        "" => "app",
+        trimmed => trimmed,
+    };
+
+    let mut id = base.to_string();
+    let mut number = 2;
+    while !used.insert(id.clone()) {
+        id = format!("{base}-{number}");
+        number += 1;
+    }
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id는_겹치지_않는다() {
+        let mut used = HashSet::new();
+        assert_eq!(
+            unique_id("Visual Studio Code", &mut used),
+            "visual-studio-code"
+        );
+        assert_eq!(
+            unique_id("visual studio code!", &mut used),
+            "visual-studio-code-2"
+        );
+        assert_eq!(unique_id("모두의 프린터", &mut used), "모두의-프린터");
+        assert_eq!(unique_id("***", &mut used), "app");
+    }
+
+    #[test]
+    fn 항목_종류가_json에_드러난다() {
+        let json = r#"{"version":1,"items":[
+            {"type":"app","id":"a","name":"A","path":"A\\a.exe"},
+            {"type":"separator"},
+            {"type":"group","name":"G","items":[{"type":"app","id":"b","name":"B","path":"b"}]}
+        ]}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        let ids: Vec<_> = apps(&config.items).iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        let again = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&again).unwrap(), config);
+    }
+
+    #[test]
+    fn 모르는_이름은_버리지_않고_오류로_알린다() {
+        let json =
+            r#"{"version":1,"items":[{"type":"app","id":"a","name":"A","path":"a","pathh":"x"}]}"#;
+        assert!(serde_json::from_str::<Config>(json).is_err());
+    }
+}
