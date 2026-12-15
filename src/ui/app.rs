@@ -1383,7 +1383,8 @@ fn tray_event(event: u32, at: POINT) {
             hide_menu();
             show_panel();
         }
-        NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => {
+        // 왼쪽 클릭(NIN_SELECT)은 메뉴를 열지 않는다. 메뉴는 오른쪽 클릭과 키보드로만 연다.
+        NIN_KEYSELECT | WM_CONTEXTMENU => {
             let just_closed = with(|app| {
                 let closed = app.menu.closed.take();
                 closed.is_some_and(|time| time.elapsed() < Duration::from_millis(400))
