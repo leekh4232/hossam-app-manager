@@ -104,6 +104,8 @@ cargo build --release
 
 ## 라이선스
 
+무료로 배포하는 오픈소스 프로그램입니다. 소스 코드에는 [GNU AGPL-3.0](LICENSE) 라이선스를 적용합니다.
+
 exe에 포함된 오픈소스의 라이선스는 [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt)에 있습니다.
 
 ## 자동 빌드

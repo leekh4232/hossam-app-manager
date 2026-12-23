@@ -4,6 +4,7 @@ version = "0.1.6"
 edition = "2024"
 description = "Windows 전용 휴대용 앱 실행기"
 repository = "https://github.com/leekh4232/hossam-app-manager"
+license = "AGPL-3.0-only"
 publish = false
 
 [[bin]]
