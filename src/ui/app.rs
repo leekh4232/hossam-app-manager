@@ -7,6 +7,7 @@
 mod access;
 mod ai;
 mod drag;
+mod feedback;
 mod manage;
 mod updates;
 
@@ -27,6 +28,7 @@ use hossam_app_manager::{
     connect::{Client, State as Link},
     edit::Draft,
     exe,
+    feedback::TITLE_MAX,
     hotkey::Command,
     launch,
     model::{Browser, Config, OpenWith, Permit, State},
@@ -63,7 +65,7 @@ use windows::{
             Threading::CreateMutexW,
         },
         UI::{
-            Controls::WM_MOUSELEAVE,
+            Controls::{EM_SETLIMITTEXT, SetWindowTheme, WM_MOUSELEAVE},
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
@@ -86,6 +88,7 @@ use super::{
     ask_window::AskWindow,
     backup_page::BackupPage,
     canvas::{Gfx, scale},
+    feedback_page,
     icons::{self, Pixels},
     menu::{Content, Menu},
     panel::{Page, Panel, TITLE_BUTTONS, TITLE_HEIGHT},
@@ -115,8 +118,8 @@ const PANEL_STYLE: WINDOW_STYLE = WINDOW_STYLE(
 );
 const PANEL_SIZE: (f32, f32) = (420.0, 700.0);
 const PANEL_MIN: (f32, f32) = (380.0, 592.0);
-/// 검색 칸 하나와 편집 화면의 칸 다섯 개.
-const EDITS: usize = 6;
+/// 검색 칸 하나, 편집 화면의 칸 다섯 개, 「불편한 점 보내기」의 칸 두 개.
+const EDITS: usize = 8;
 
 /// 키보드로 트레이 아이콘을 골랐을 때의 알림(shellapi.h).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -218,6 +221,18 @@ pub enum Action {
     CopyAiConfig,
     ShowAiLog,
     ClearAiLog,
+    ShowFeedback,
+    /// `true`면 이미 등록됐을 수 있는 글도 다시 보낸다.
+    SendFeedback(bool),
+    StopFeedback,
+    /// 앞서 보낸 글이 등록됐으니 지운다.
+    ClearFeedback,
+    /// 다시 보낼지 묻는 것을 그만둔다.
+    KeepFeedback,
+    CopyCode,
+    /// GitHub의 페이지.
+    OpenGithub(String),
+    SignOut,
 }
 
 /// 단축키를 정할 수 있는 자리.
@@ -259,6 +274,7 @@ pub enum Event {
     AiLinks(Vec<(Client, Link)>),
     /// 등록(`true`)이나 해제를 마쳤다.
     AiConnected(Client, bool, Result<()>),
+    Feedback(feedback::News),
     /// 화면 읽기 프로그램에서 누른 동작.
     Press(Action),
 }
@@ -452,11 +468,16 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
         )?;
         let mut edits = [HWND::default(); EDITS];
         for (index, edit) in edits.iter_mut().enumerate() {
+            let style = if index == feedback_page::BODY {
+                WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32)
+            } else {
+                WINDOW_STYLE(ES_AUTOHSCROLL as u32)
+            };
             *edit = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("EDIT"),
                 None,
-                WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD | style,
                 0,
                 0,
                 0,
@@ -468,6 +489,8 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
             )?;
             let _ = SetWindowSubclass(*edit, Some(edit_proc), index, 0);
         }
+        let limit = Some(WPARAM(TITLE_MAX));
+        SendMessageW(edits[feedback_page::TITLE], EM_SETLIMITTEXT, limit, None);
         DragAcceptFiles(panel, true);
         let corner = DWMWCP_ROUND;
         // Windows 10에는 없는 설정이라 실패해도 된다.
@@ -564,7 +587,12 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
         let result = message_loop(panel, menu, &edits);
         tray(NIM_DELETE, |_| {});
         let app = APP.with(|slot| slot.borrow_mut().take());
-        result.map(|()| app.and_then(|app| app.next))
+        result.map(|()| {
+            app.and_then(|mut app| {
+                app.panel.feedback.stop(&app.store);
+                app.next
+            })
+        })
     }
 }
 
@@ -777,6 +805,11 @@ fn perform(action: Action) {
         Action::Back => match page {
             Page::Ai => manage::show_settings(),
             Page::AiLog => ai::show(),
+            Page::Feedback => {
+                if feedback::leave() {
+                    manage::show_settings();
+                }
+            }
             _ => {
                 with(|app| app.panel.open(Page::Main));
                 sync_edits();
@@ -893,6 +926,16 @@ fn perform(action: Action) {
         Action::CopyAiConfig => ai::copy_config(panel),
         Action::ShowAiLog => ai::show_log(),
         Action::ClearAiLog => ai::clear_log(),
+        Action::ShowFeedback => feedback::show(),
+        Action::SendFeedback(again) => feedback::send(again),
+        Action::StopFeedback => {
+            feedback::stop();
+        }
+        Action::ClearFeedback => feedback::clear(),
+        Action::KeepFeedback => feedback::dismiss(),
+        Action::CopyCode => feedback::copy_code(panel),
+        Action::OpenGithub(url) => feedback::open(&url),
+        Action::SignOut => feedback::sign_out(),
     }
     redraw(panel);
     redraw(edit);
@@ -975,6 +1018,11 @@ fn quit() {
     {
         return;
     }
+    if with(|app| app.panel.feedback.posting()) == Some(true) {
+        let text = "GitHub에 보내는 중입니다.\n\n결과를 받은 뒤에 종료할 수 있습니다.";
+        dialog::info(false, text);
+        return;
+    }
     save_window();
     with(|app| {
         app.panel.repos.stop_and_wait();
@@ -1004,6 +1052,10 @@ fn hide_panel() {
     let Some((panel, ..)) = handles() else {
         return;
     };
+    if !feedback::leave() {
+        redraw(panel);
+        return;
+    }
     save_window();
     // SAFETY: 이 스레드의 창이다.
     let _ = unsafe { ShowWindow(panel, SW_HIDE) };
@@ -1147,7 +1199,7 @@ fn sync_edits() {
 fn focus_target() -> Option<HWND> {
     with(|app| match (app.panel.page, &app.panel.ui.focus) {
         (Page::Main, _) => app.edits[0],
-        (Page::Form, Some(Action::Field(index))) => app.edits[*index],
+        (Page::Form | Page::Feedback, Some(Action::Field(index))) => app.edits[*index],
         _ => app.panel.ui.hwnd,
     })
 }
@@ -1259,6 +1311,13 @@ fn apply_theme() {
             );
             redraw(window);
         }
+        // 여러 줄 입력 칸의 스크롤 막대.
+        let name = if theme.dark {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        };
+        let _ = SetWindowTheme(edits[feedback_page::BODY], name, None);
         for edit in edits {
             let _ = InvalidateRect(Some(edit), None, true);
         }
@@ -1480,6 +1539,8 @@ fn press(on_panel: bool, key: VIRTUAL_KEY) -> bool {
     let action = match key {
         // 입력 칸에서는 커서를 움직이고 글자를 지우고 빈칸을 넣는다.
         VK_UP | VK_DOWN | VK_SPACE | VK_APPS if typing => return false,
+        // 여러 줄 입력 칸에서는 줄을 바꾼다.
+        VK_RETURN if focus == Some(Action::Field(feedback_page::BODY)) => return false,
         VK_DELETE | VK_F2 => match focus {
             Some(Action::Open { id, .. }) if on_panel => Some(if key == VK_F2 {
                 Action::Edit(id)
@@ -1753,16 +1814,19 @@ extern "system" fn window_proc(
                 with(|app| {
                     if edit == app.edits[0] {
                         app.panel.set_query(text);
-                    } else if let Some(index) = app.edits.iter().position(|x| *x == edit)
-                        && let Some(form) = &mut app.panel.form
-                    {
-                        form.set_field(index, text);
+                    } else if let Some(index) = app.edits.iter().position(|x| *x == edit) {
+                        if index >= feedback_page::TITLE {
+                            app.panel.feedback.set_field(index, text);
+                        } else if let Some(form) = &mut app.panel.form {
+                            form.set_field(index, text);
+                        }
                     }
                 });
                 redraw(window);
                 LRESULT(0)
             }
-            WM_CTLCOLOREDIT if is_panel => {
+            // 잠근 입력 칸은 WM_CTLCOLORSTATIC으로 묻는다.
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC if is_panel => {
                 let colors = with(|app| (app.panel.ui.theme, app.edit_brush));
                 let Some((theme, brush)) = colors else {
                     return default();
@@ -1829,8 +1893,8 @@ extern "system" fn window_proc(
                         return LRESULT(0);
                     }
                     with(|app| {
-                        // 편집 화면에서는 글자를 넣던 칸이 그대로 남는다.
-                        if !is_panel || app.panel.page != Page::Form {
+                        // 글을 쓰는 화면에서는 글자를 넣던 칸이 그대로 남는다.
+                        if !is_panel || !matches!(app.panel.page, Page::Form | Page::Feedback) {
                             app.surface(window).focus = None;
                         }
                     });
@@ -1898,6 +1962,7 @@ extern "system" fn window_proc(
                         Event::AiConnected(client, add, result) => {
                             ai::connected(client, add, result);
                         }
+                        Event::Feedback(news) => feedback::arrived(news),
                         Event::Press(action) => perform(action),
                         _ => {}
                     }
@@ -1935,6 +2000,7 @@ extern "system" fn window_proc(
             }
             WM_ENDSESSION if is_panel && wparam.0 != 0 => {
                 save_window();
+                with(|app| app.panel.feedback.stop(&app.store));
                 LRESULT(0)
             }
             _ if is_panel && message == taskbar_created() => {

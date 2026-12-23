@@ -41,6 +41,7 @@ use windows::{
 
 use super::{
     super::{
+        feedback_page::BODY,
         form_page::{FormPage, NAME, TARGET},
         import_page::ImportPage,
         menu::Content,
@@ -154,7 +155,7 @@ pub fn edit(id: &str, error: &str) {
     }
 }
 
-/// 입력 칸에 커서를 놓고 내용을 모두 고른다.
+/// 입력 칸에 커서를 놓고 내용을 모두 고른다. 여러 줄 칸은 실수로 덮어쓰지 않게 고르지 않는다.
 pub fn focus_field(index: usize) {
     let Some(edit) = with(|app| app.edits[index]) else {
         return;
@@ -162,7 +163,8 @@ pub fn focus_field(index: usize) {
     // SAFETY: 이 스레드의 창이다.
     unsafe {
         let _ = SetFocus(Some(edit));
-        SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        let start = if index == BODY { usize::MAX } else { 0 };
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(-1)));
     }
 }
 

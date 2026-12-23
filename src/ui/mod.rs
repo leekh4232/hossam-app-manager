@@ -5,6 +5,7 @@ mod app;
 mod ask_window;
 mod backup_page;
 mod canvas;
+mod feedback_page;
 mod form_page;
 mod icons;
 mod import_page;

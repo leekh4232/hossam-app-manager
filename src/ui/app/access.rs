@@ -35,6 +35,7 @@ use windows_core::IUnknownImpl;
 use super::{Action, App, Event, Slot, handles, redraw, to_screen, with};
 use crate::ui::{
     canvas::scale,
+    feedback_page::{BODY, TITLE},
     form_page::{ARGS, GROUP, NAME, SOURCE, TARGET},
     panel::Page,
 };
@@ -127,6 +128,8 @@ pub fn name_edits() {
     names[ARGS] = "실행 인자";
     names[GROUP] = "그룹";
     names[SOURCE] = "업데이트 출처";
+    names[TITLE] = "제목";
+    names[BODY] = "내용";
     // SAFETY: COM을 켠 화면 스레드이고 문자열은 호출이 끝날 때까지 살아 있다.
     unsafe {
         let service: Result<IAccPropServices> =
@@ -348,6 +351,24 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
         Action::CopyAiConfig => button("그 밖의 AI 프로그램, 설정 복사"),
         Action::ShowAiLog => button("AI 요청 기록 보기"),
         Action::ClearAiLog => button("기록 지우기"),
+        Action::ShowFeedback => button("불편한 점 보내기"),
+        Action::SendFeedback(again) => button(if *again { "다시 보내기" } else { "전송" }),
+        Action::StopFeedback | Action::KeepFeedback => button("취소"),
+        Action::ClearFeedback => button("등록됐으니 글 지우기"),
+        Action::CopyCode => {
+            let code = app.panel.feedback.code().map_or("", |code| &code.user_code);
+            (format!("코드 {code} 복사"), Role::Button)
+        }
+        Action::OpenGithub(url) => {
+            let page = &app.panel.feedback;
+            let link = page.link.as_ref().filter(|link| link.url == *url);
+            button(match link {
+                Some(link) => &link.text,
+                None if page.code().is_some() => "브라우저 다시 열기",
+                None => "이슈 목록 보기",
+            })
+        }
+        Action::SignOut => button("로그아웃"),
         Action::Add(kind) => button(match kind {
             Kind::App => "앱 추가",
             Kind::Folder => "폴더 추가",

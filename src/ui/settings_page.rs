@@ -142,7 +142,10 @@ impl SettingsPage {
         self.scroll.draw(ui, width);
 
         let version = format!("버전 {}", env!("CARGO_PKG_VERSION"));
-        let buttons = [("데이터 폴더 열기", false, Action::OpenData)];
+        let buttons = [
+            ("데이터 폴더 열기", false, Action::OpenData),
+            ("불편한 점 보내기", false, Action::ShowFeedback),
+        ];
         widgets::footer(ui, width, height, (&version, theme.sub), &buttons);
     }
 }

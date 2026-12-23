@@ -308,7 +308,7 @@ impl FormPage {
 }
 
 /// 칸 위의 이름표.
-fn caption(ui: &Surface, area: Rect, text: &str) {
+pub fn caption(ui: &Surface, area: Rect, text: &str) {
     let area = rect(area.left, area.top - 22.0, area.right - area.left, 20.0);
     ui.canvas
         .text(text, Font::Note, area, ui.theme.ink, Align::Left);

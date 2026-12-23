@@ -303,7 +303,8 @@ fn moved(id: &str, exe: &Path) {
 
 /// 다시 시작하면 잃거나 끊기는 일을 하고 있다.
 fn busy(app: &App) -> bool {
-    app.panel.page == Page::Form
+    matches!(app.panel.page, Page::Form | Page::Feedback)
+        || app.panel.feedback.busy()
         || app.panel.backup.running()
         || app.panel.repos.syncing()
         || app.ai.busy()

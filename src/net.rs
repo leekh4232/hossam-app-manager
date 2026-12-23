@@ -41,14 +41,35 @@ impl Drop for Handle {
     }
 }
 
+struct Request {
+    handle: Handle,
+    // 요청보다 나중에 닫아야 한다.
+    _connection: Handle,
+    _session: Handle,
+}
+
 pub struct Response {
     pub status: u32,
     /// 응답이 알려 준 길이. 모르면 0.
     pub length: u64,
-    request: Handle,
-    // 요청보다 나중에 닫아야 한다.
-    _connection: Handle,
-    _session: Handle,
+    request: Request,
+}
+
+/// `post`로 받은 답.
+pub struct Reply {
+    pub status: u32,
+    pub text: String,
+    /// 요청이 많아 잠시 막았다는 머리말이 있다.
+    pub limited: bool,
+}
+
+/// 답을 받지 못했다. 까닭에는 보낸 내용이 섞일 수 있어 담지 않는다.
+#[derive(Debug)]
+pub enum Lost {
+    /// 내용을 보내기 전에 실패했다.
+    NotSent,
+    /// 서버가 받았는지 알 수 없다.
+    NoReply,
 }
 
 pub fn get(url: &str) -> Result<Response> {
@@ -65,11 +86,47 @@ pub fn size(url: &str) -> Result<u64> {
     Ok(response.length)
 }
 
+/// 넘어간 주소로 비밀값이 가지 않게 다른 주소로 넘기는 응답도 그대로 돌려준다.
+pub fn post(url: &str, headers: &str, body: &[u8]) -> Result<Reply, Lost> {
+    let request = open(w!("POST"), url).map_err(|_| Lost::NotSent)?;
+    let headers: Vec<u16> = headers.encode_utf16().collect();
+    let size = body.len() as u32;
+    let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+    // SAFETY: 넘기는 값은 호출이 끝날 때까지 살아 있고 크기를 함께 넘긴다.
+    unsafe {
+        let handle = request.handle.0;
+        // 머리말만 먼저 보낸다. 여기까지 실패하면 내용은 나가지 않은 것이 확실하다.
+        WinHttpSetOption(Some(handle), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy))
+            .and_then(|()| WinHttpSendRequest(handle, Some(&headers), None, 0, size, 0))
+            .map_err(|_| Lost::NotSent)?;
+        WinHttpWriteData(handle, Some(body.as_ptr().cast()), size, &mut 0)
+            .map_err(|_| Lost::NoReply)?;
+    }
+    let response = receive(request).map_err(|_| Lost::NoReply)?;
+    let named = |kind, name| header(&response.request, kind, name);
+    let left = named(WINHTTP_QUERY_CUSTOM, w!("X-RateLimit-Remaining"));
+    Ok(Reply {
+        status: response.status,
+        limited: named(WINHTTP_QUERY_RETRY_AFTER, PCWSTR::null()).is_some()
+            || left.as_deref() == Some("0"),
+        // 상태 코드만으로도 까닭을 알 수 있다.
+        text: response.text().unwrap_or_default(),
+    })
+}
+
 fn host(url: &str) -> Option<&str> {
     url.split_once("://")?.1.split('/').next()
 }
 
 fn request(method: PCWSTR, url: &str) -> Result<Response> {
+    let request = open(method, url)?;
+    // SAFETY: open()에서 받은 핸들이다.
+    unsafe { WinHttpSendRequest(request.handle.0, None, None, 0, 0, 0)? };
+    receive(request)
+}
+
+/// 요청을 준비한다. 아직 연결하지는 않는다.
+fn open(method: PCWSTR, url: &str) -> Result<Request> {
     let testing = TEST_SERVER.is_some_and(|server| url.starts_with(server));
     let (secure, rest) = match url.split_once("://") {
         Some(("https", rest)) => (true, rest),
@@ -99,7 +156,7 @@ fn request(method: PCWSTR, url: &str) -> Result<Response> {
         WinHttpSetTimeouts(session.0, TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT)?;
         let connection = Handle::new(WinHttpConnect(session.0, &HSTRING::from(server), port, 0))?;
         // https에서 http로 넘기는 응답은 WinHTTP가 기본으로 거부한다.
-        let request = Handle::new(WinHttpOpenRequest(
+        let handle = Handle::new(WinHttpOpenRequest(
             connection.0,
             method,
             &HSTRING::from(path),
@@ -108,34 +165,42 @@ fn request(method: PCWSTR, url: &str) -> Result<Response> {
             std::ptr::null(),
             flags,
         ))?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-        let status = header(&request, WINHTTP_QUERY_STATUS_CODE)
-            .and_then(|text| text.parse().ok())
-            .context("서버의 응답을 읽지 못했습니다")?;
-        let length = header(&request, WINHTTP_QUERY_CONTENT_LENGTH)
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(0);
-        Ok(Response {
-            status,
-            length,
-            request,
+        Ok(Request {
+            handle,
             _connection: connection,
             _session: session,
         })
     }
 }
 
-/// 짧은 응답 머리말 하나.
-fn header(request: &Handle, kind: u32) -> Option<String> {
+/// 보낸 요청의 응답을 기다린다.
+fn receive(request: Request) -> Result<Response> {
+    // SAFETY: open()에서 받은 핸들이다.
+    unsafe { WinHttpReceiveResponse(request.handle.0, std::ptr::null_mut())? };
+    let number = |kind| header(&request, kind, PCWSTR::null());
+    let status = number(WINHTTP_QUERY_STATUS_CODE)
+        .and_then(|text| text.parse().ok())
+        .context("서버의 응답을 읽지 못했습니다")?;
+    let length = number(WINHTTP_QUERY_CONTENT_LENGTH)
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0);
+    Ok(Response {
+        status,
+        length,
+        request,
+    })
+}
+
+/// 짧은 응답 머리말 하나. `name`은 `WINHTTP_QUERY_CUSTOM`일 때만 쓴다.
+fn header(request: &Request, kind: u32, name: PCWSTR) -> Option<String> {
     let mut buffer = [0u16; 64];
     let mut size = size_of_val(&buffer) as u32;
     // SAFETY: 버퍼의 크기를 함께 넘긴다.
     unsafe {
         WinHttpQueryHeaders(
-            request.0,
+            request.handle.0,
             kind,
-            PCWSTR::null(),
+            name,
             Some(buffer.as_mut_ptr().cast()),
             &mut size,
             std::ptr::null_mut(),
@@ -154,7 +219,7 @@ impl Response {
             // SAFETY: 버퍼의 크기를 함께 넘긴다.
             unsafe {
                 WinHttpReadData(
-                    self.request.0,
+                    self.request.handle.0,
                     buffer.as_mut_ptr().cast(),
                     buffer.len() as u32,
                     &mut read,

@@ -9,10 +9,14 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::model::{Config, FORMAT_VERSION, State};
+use crate::{
+    feedback::Draft,
+    model::{Config, FORMAT_VERSION, State},
+};
 
 pub const DATA_DIR: &str = "HossamAppManager.data";
 pub const BACKUP_DIR: &str = "backup";
+const FEEDBACK: &str = "feedback-draft.json";
 
 pub struct Store {
     base: PathBuf,
@@ -55,6 +59,20 @@ impl Store {
         self.write("state.json", state)
     }
 
+    /// 「불편한 점 보내기」에서 쓰던 글. 읽지 못하면 빈 글로 시작한다.
+    pub fn load_feedback(&self) -> Draft {
+        self.read(FEEDBACK).ok().flatten().unwrap_or_default()
+    }
+
+    /// 빈 글이면 파일을 지운다. 저장하지 못해도 글은 화면에 남아 있어 실패를 알리지 않는다.
+    pub fn save_feedback(&self, draft: &Draft) {
+        if draft.is_empty() {
+            let _ = fs::remove_file(self.data_dir().join(FEEDBACK));
+        } else {
+            let _ = self.replace(FEEDBACK, draft, false);
+        }
+    }
+
     fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         let path = self.data_dir().join(name);
         let text = match fs::read_to_string(&path) {
@@ -72,8 +90,13 @@ impl Store {
             .with_context(|| format!("{}의 내용이 올바르지 않습니다", path.display()))
     }
 
-    /// 임시 파일에 다 쓴 뒤 바꿔 끼운다. 도중에 꺼져도 이전 파일이 남는다.
     fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        self.replace(name, value, true)
+    }
+
+    /// 임시 파일에 다 쓴 뒤 바꿔 끼운다. 도중에 꺼져도 이전 파일이 남는다.
+    /// `backup`이면 직전 내용도 남긴다.
+    fn replace<T: Serialize>(&self, name: &str, value: &T, backup: bool) -> Result<()> {
         let dir = self.data_dir();
         let path = dir.join(name);
         let save = || -> Result<()> {
@@ -84,7 +107,7 @@ impl Store {
             file.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            if path.exists() {
+            if backup && path.exists() {
                 fs::copy(&path, backups.join(name))?;
             }
             fs::rename(&temp, &path)?;

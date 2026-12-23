@@ -12,6 +12,7 @@ use super::{
     app::{Action, EXE_ICON, Shared},
     backup_page::BackupPage,
     canvas::{Align, Font, Gfx, Rect, rect},
+    feedback_page::{self, FeedbackPage},
     form_page::FormPage,
     import_page::ImportPage,
     repos_page::ReposPage,
@@ -41,6 +42,7 @@ pub enum Page {
     Repos,
     Ai,
     AiLog,
+    Feedback,
 }
 
 pub struct Panel {
@@ -55,6 +57,7 @@ pub struct Panel {
     pub repos: ReposPage,
     pub ai: AiPage,
     pub ai_log: AiLogPage,
+    pub feedback: FeedbackPage,
     pub tab: Kind,
     query: String,
     scroll: Scroll,
@@ -105,6 +108,7 @@ impl Panel {
             repos: ReposPage::default(),
             ai: AiPage::default(),
             ai_log: AiLogPage::default(),
+            feedback: FeedbackPage::new(),
             tab: Kind::App,
             query: String::new(),
             scroll: Scroll::default(),
@@ -144,24 +148,24 @@ impl Panel {
 
     /// 지금 화면에 보일 입력 칸의 번호와 자리.
     pub fn edits(&self) -> Vec<(usize, Rect)> {
-        let (width, _) = self.ui.canvas.size();
-        match (self.page, &self.form) {
-            (Page::Main, _) => vec![(0, rect(50.0, 54.0, width - 74.0, 20.0))],
-            (Page::Form, Some(form)) => {
-                let mut edits = form.edits(&self.ui, width);
-                for (_, area) in &mut edits {
-                    let width = area.right - area.left;
-                    *area = rect(area.left + 9.0, area.top + 7.0, width - 18.0, 20.0);
-                }
-                edits
-            }
+        let (width, height) = self.ui.canvas.size();
+        let mut edits = match (self.page, &self.form) {
+            (Page::Main, _) => return vec![(0, rect(50.0, 54.0, width - 74.0, 20.0))],
+            (Page::Form, Some(form)) => form.edits(&self.ui, width),
+            (Page::Feedback, _) => self.feedback.edits(&self.ui, width, height),
             _ => Vec::new(),
+        };
+        for (_, area) in &mut edits {
+            let (width, height) = (area.right - area.left, area.bottom - area.top);
+            *area = rect(area.left + 9.0, area.top + 7.0, width - 18.0, height - 14.0);
         }
+        edits
     }
 
     /// 비어 있는 입력 칸의 안내 글.
     pub fn cue(&self, index: usize) -> String {
         match &self.form {
+            _ if index >= feedback_page::TITLE => self.feedback.cue(index).into(),
             Some(form) if index > 0 => form.cue(index),
             _ => "앱, 폴더, 사이트 검색".into(),
         }
@@ -190,6 +194,7 @@ impl Panel {
             Page::Repos => self.repos.draw(&mut self.ui, width, height),
             Page::Ai => self.ai.draw(&mut self.ui, shared, width, height),
             Page::AiLog => self.ai_log.draw(&mut self.ui, width, height),
+            Page::Feedback => self.feedback.draw(&mut self.ui, width, height),
         }
         self.ui.canvas.end()
     }
@@ -205,6 +210,7 @@ impl Panel {
             Page::Repos => "저장소",
             Page::Ai => "AI 제어",
             Page::AiLog => "AI 요청 기록",
+            Page::Feedback => "불편한 점 보내기",
         }
     }
 
@@ -663,6 +669,9 @@ impl Panel {
     pub fn enter(&self) -> Option<Action> {
         if self.page == Page::Form && matches!(self.ui.focus, None | Some(Action::Field(_))) {
             return Some(Action::Save);
+        }
+        if self.ui.focus == Some(Action::Field(feedback_page::TITLE)) {
+            return Some(Action::Field(feedback_page::BODY));
         }
         if self.ui.focus.is_some() || self.idle() || self.page != Page::Main {
             return self.ui.focus.clone();
