@@ -422,48 +422,45 @@ fn put(store: &Store, target: &Target, release: &Release, package: &Package) -> 
 
 /// VS Code에서 넣을 것과 치울 것. VS Code의 것으로 확인한 것만 치우고, 사용자가 둔 다른 파일은 남긴다.
 fn plan_vscode(dir: &Path, package: &Package) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let mut moved: Vec<PathBuf> = children(dir)?
-        .into_iter()
-        .filter(|name| update::is_vscode_part(dir, name))
-        .collect();
-    let gone = |moved: &[PathBuf], item: &Path| {
-        let first = item.components().next().map(|x| x.as_os_str());
-        let same =
-            |x: &PathBuf| first.is_some_and(|first| x.as_os_str().eq_ignore_ascii_case(first));
-        moved.iter().any(same)
+    let parts = |dir: &Path| -> Result<Vec<PathBuf>> {
+        let mut names = children(dir)?;
+        names.retain(|name| update::is_vscode_part(dir, name));
+        Ok(names)
+    };
+    // 통째로 치울 폴더.
+    let old = parts(dir)?;
+    let inside_old = |item: &Path| {
+        let first = item.iter().next().unwrap_or_default();
+        old.iter()
+            .any(|x| x.as_os_str().eq_ignore_ascii_case(first))
     };
     let mut placed = Vec::new();
     for name in children(&package.dir)? {
         let taken = dir.join(&name).exists();
-        if name.as_os_str().eq_ignore_ascii_case("data") && taken {
+        if taken && name.as_os_str().eq_ignore_ascii_case("data") {
             continue;
         }
         // 없던 폴더는 통째로 옮기고, 있던 폴더에는 파일마다 넣는다.
-        if !taken || gone(&moved, &name) || !package.dir.join(&name).is_dir() {
-            placed.push(name);
+        if taken && !inside_old(&name) && package.dir.join(&name).is_dir() {
+            let items = package.items.iter().filter(|item| item.starts_with(&name));
+            placed.extend(items.cloned());
         } else {
-            placed.extend(
-                package
-                    .items
-                    .iter()
-                    .filter(|x| x.starts_with(&name))
-                    .cloned(),
-            );
+            placed.push(name);
         }
     }
-    let mut same = placed.clone();
+    let mut moved = placed.clone();
     // 예전에는 버전 폴더에 든 것이 맨 위에 있었다. 남겨 두면 새 Code.exe가 옛 DLL을 읽는다.
-    for item in &package.items {
-        let mut parts = item.components();
-        let first = parts.next().map(|x| PathBuf::from(x.as_os_str()));
-        if first.is_some_and(|first| update::is_vscode_part(&package.dir, &first)) {
-            same.push(parts.as_path().into());
-        }
+    for version in parts(&package.dir)?
+        .iter()
+        .filter(|x| !x.ends_with("resources"))
+    {
+        let items = package.items.iter();
+        moved.extend(items.filter_map(|item| Some(item.strip_prefix(version).ok()?.into())));
     }
-    same.sort();
-    same.dedup();
-    same.retain(|item| !gone(&moved, item) && dir.join(item).is_file());
-    moved.extend(same);
+    moved.sort();
+    moved.dedup();
+    moved.retain(|item| !inside_old(item) && dir.join(item).is_file());
+    moved.extend(old);
     Ok((placed, moved))
 }
 

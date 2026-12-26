@@ -1101,11 +1101,11 @@ fn show_panel() {
     };
     // SAFETY: 이 스레드의 창이다.
     unsafe {
+        let minimized = IsIconic(panel).as_bool();
         // 숨어 있는 동안 모니터가 바뀌었을 수 있다.
-        if !IsWindowVisible(panel).as_bool() {
+        if !minimized && !IsWindowVisible(panel).as_bool() {
             place_panel(panel);
         }
-        let minimized = IsIconic(panel).as_bool();
         let _ = ShowWindow(panel, if minimized { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(panel);
         let _ = SetFocus(focus_target());
