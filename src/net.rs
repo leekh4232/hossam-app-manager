@@ -5,6 +5,9 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     path::Path,
+    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +22,10 @@ const BUFFER: usize = 1 << 16;
 const MAX_TEXT: usize = 16 << 20;
 /// 이 시간(밀리초) 동안 한 바이트도 오지 않으면 포기한다.
 const TIMEOUT: i32 = 30_000;
+/// 데이터를 기다리는 동안 이만큼마다 중지했는지 본다.
+const PATIENCE: Duration = Duration::from_millis(100);
+/// 파일에 쓰기를 기다리는 조각의 수.
+const QUEUE: usize = 16;
 
 /// 시험용 서버. 배포하는 exe에는 들어가지 않도록 빌드할 때만 정한다.
 pub const TEST_SERVER: Option<&str> = option_env!("HAM_TEST_SERVER");
@@ -215,15 +222,18 @@ impl Response {
     fn read(&self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let mut buffer = vec![0u8; BUFFER];
         loop {
-            let mut read = 0;
-            // SAFETY: 버퍼의 크기를 함께 넘긴다.
+            let (mut ready, mut read) = (0, 0);
+            // 온 만큼만 읽는다. 버퍼를 채우라고 하면 조금씩 오는 동안 돌아오지 않는다.
+            // SAFETY: 버퍼의 크기를 넘지 않게 읽는다.
             unsafe {
-                WinHttpReadData(
-                    self.request.handle.0,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len() as u32,
-                    &mut read,
-                )
+                WinHttpQueryDataAvailable(self.request.handle.0, &mut ready).and_then(|()| {
+                    WinHttpReadData(
+                        self.request.handle.0,
+                        buffer.as_mut_ptr().cast(),
+                        ready.min(BUFFER as u32),
+                        &mut read,
+                    )
+                })
             }
             .context("내려받다가 연결이 끊겼습니다")?;
             if read == 0 {
@@ -246,29 +256,66 @@ impl Response {
     }
 }
 
+/// 응답이 알려 준 전체 길이와 받은 조각.
+type Part = Result<(u64, Vec<u8>)>;
+
 /// 파일로 받고 SHA-256을 돌려준다. `progress`가 `false`를 돌려주면 멈춘다.
+/// WinHTTP가 기다리는 동안에는 끼어들 수 없어 따로 받는다. 멈추면 그 스레드는 기다리던 것이 오거나
+/// 시간이 다 되었을 때 스스로 끝난다.
 pub fn download(
     url: &str,
     path: &Path,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<String> {
+    let (sender, parts) = sync_channel(QUEUE);
+    let url = url.to_owned();
+    thread::spawn(move || {
+        if let Err(error) = fetch(&url, &sender) {
+            let _ = sender.send(Err(error));
+        }
+    });
+    save(&parts, path, progress)
+}
+
+fn fetch(url: &str, sender: &SyncSender<Part>) -> Result<()> {
     let response = get(url)?;
     if response.status != 200 {
         bail!("내려받지 못했습니다(서버 응답 {})", response.status);
     }
+    let send = |part: &[u8]| -> Result<()> {
+        sender.send(Ok((response.length, part.to_vec())))?;
+        Ok(())
+    };
+    // 내용이 하나도 오지 않아도 길이는 알린다.
+    send(&[])?;
+    response.read(send)
+}
+
+fn save(
+    parts: &Receiver<Part>,
+    path: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<String> {
     let mut file = File::create(path)?;
     let mut hash = Sha256::new();
-    let mut done = 0;
-    response.read(|part| {
-        file.write_all(part)?;
-        hash.update(part);
-        done += part.len() as u64;
-        if !progress(done, response.length) {
+    let (mut done, mut total) = (0, 0);
+    loop {
+        match parts.recv_timeout(PATIENCE) {
+            Ok(part) => {
+                let (length, part) = part?;
+                file.write_all(&part)?;
+                hash.update(&part);
+                done += part.len() as u64;
+                total = length;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if !progress(done, total) {
             bail!("중지했습니다");
         }
-        Ok(())
-    })?;
-    if response.length > 0 && done != response.length {
+    }
+    if total > 0 && done != total {
         bail!("파일을 끝까지 받지 못했습니다");
     }
     Ok(hex(&hash.finalize()))
@@ -300,6 +347,28 @@ mod tests {
         for url in ["http://example.com/a", "file:///C:/a", "example.com"] {
             assert!(get(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn 데이터를_기다리는_동안에도_중지한다() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let (sender, parts) = sync_channel(QUEUE);
+        sender.send(Ok((10, b"abc".to_vec()))).unwrap();
+        let mut calls = 0;
+        // 첫 조각 뒤로는 아무것도 오지 않는다.
+        let result = save(&parts, &path, &mut |done, total| {
+            assert_eq!((done, total), (3, 10));
+            calls += 1;
+            calls < 3
+        });
+        assert_eq!(result.unwrap_err().to_string(), "중지했습니다");
+        drop(sender);
+        // 다 받기 전에 끊겼다.
+        let (sender, parts) = sync_channel(QUEUE);
+        sender.send(Ok((10, b"abc".to_vec()))).unwrap();
+        drop(sender);
+        assert!(save(&parts, &path, &mut |_, _| true).is_err());
     }
 
     #[test]

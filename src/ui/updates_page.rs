@@ -379,6 +379,11 @@ impl UpdatesPage {
         }
     }
 
+    fn stopping(&self) -> bool {
+        let work = self.work.as_ref();
+        work.is_some_and(|work| work.cancel.load(Ordering::Relaxed))
+    }
+
     /// 프로그램을 끝내기 전에 부른다. 파일을 바꾸는 중이면 마칠 때까지 기다린다.
     pub fn stop_and_wait(&mut self) {
         self.stop();
@@ -575,6 +580,10 @@ impl UpdatesPage {
         let buttons = match self.work.as_ref().map(|work| &work.job) {
             Some(Job::Check { done, total, .. }) => {
                 note = format!("{total}개 중 {done}개 확인함");
+                vec![]
+            }
+            Some(Job::Install { .. }) if self.stopping() => {
+                note = "중지하는 중".into();
                 vec![]
             }
             Some(Job::Install { .. }) => vec![("중지", false, Action::StopUpdate)],
