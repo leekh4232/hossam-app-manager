@@ -11,6 +11,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use hossam_app_manager::{
     autostart::Registered,
     catalog::Kind,
+    connect::State,
     model::{Browser, OpenWith, Permit, UpdateCheck},
     sync::Mode,
 };
@@ -351,7 +352,16 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
             let on = task.permit(&settings.ai) == *permit;
             chosen(format!("{} {text}", task.title()), on)
         }
-        Action::ConnectAi(client) => (format!("{}에 등록", client.title()), Role::Button),
+        Action::ConnectAi(client) => {
+            let elsewhere = (*client, State::Elsewhere);
+            let links = app.panel.ai.links.as_deref().unwrap_or_default();
+            let text = if links.contains(&elsewhere) {
+                "등록 바꾸기, 다른 폴더의 앱이 등록되어 있습니다"
+            } else {
+                "등록"
+            };
+            (format!("{} {text}", client.title()), Role::Button)
+        }
         Action::DisconnectAi(client) => (format!("{}에서 해제", client.title()), Role::Button),
         Action::CopyAiConfig => button("그 밖의 AI 프로그램, 설정 복사"),
         Action::ShowAiLog => button("AI 요청 기록 보기"),
