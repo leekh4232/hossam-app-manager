@@ -204,3 +204,16 @@ impl ImportPage {
         Some(Action::Pick(next))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 없어진_줄을_눌러도_멈추지_않는다() {
+        let mut page = ImportPage::default();
+        page.set_source(3);
+        page.toggle(5, &Config::default());
+        assert!(page.source == 0 && page.sites().is_empty() && !page.is_picked(5));
+    }
+}

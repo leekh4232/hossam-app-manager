@@ -2228,4 +2228,26 @@ mod tests {
             area(1000, 0, 1840, 1000)
         );
     }
+    #[test]
+    fn 낮은_모니터에서도_창이_화면_안에_들어간다() {
+        let work = |height| RECT {
+            right: 1920,
+            bottom: height,
+            ..RECT::default()
+        };
+        assert_eq!(min_height(work(1032), 1.0), 592);
+        assert_eq!(min_height(work(996), 1.75), 996);
+        assert_eq!(min_height(work(984), 2.0), 984);
+    }
+
+    #[test]
+    fn 보지_못한_백업_결과는_화면을_열어도_남는다() {
+        let (sender, _events) = channel();
+        let notifier = Notifier { sender, window: 0 };
+        let dir = tempfile::tempdir().unwrap();
+        let mut page = BackupPage::new(dir.path(), &dir.path().join("a.exe"));
+        page.finish(Ok(Report::default()));
+        page.open(notifier);
+        assert!(page.succeeded());
+    }
 }

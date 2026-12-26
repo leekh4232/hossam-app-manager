@@ -228,3 +228,17 @@ impl Drop for ProgressWindow {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 겹쳐_뜬_창이_모두_닫혀야_풀린다() {
+        let first = Opened::new();
+        drop(Opened::new());
+        assert!(is_open());
+        drop(first);
+        assert!(!is_open());
+    }
+}

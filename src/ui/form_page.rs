@@ -343,3 +343,42 @@ pub fn caption(ui: &Surface, area: Rect, text: &str) {
     ui.canvas
         .text(text, Font::Note, area, ui.theme.ink, Align::Left);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 바꾼_내용이_있을_때만_나가기_전에_묻는다() {
+        let mut form = FormPage::new(Draft::new(Kind::App, String::new()), "", &[]);
+        assert!(!form.dirty());
+        form.draft.kind = Kind::Site;
+        assert!(!form.dirty());
+        form.set_field(NAME, "이름".into());
+        assert!(form.dirty());
+        form.set_field(NAME, String::new());
+        assert!(!form.dirty());
+    }
+
+    #[test]
+    fn 낮은_창에서도_모든_칸이_아래쪽_단추_위에_있다() {
+        // 1080p 모니터의 배율 100%(최소 크기)와 200%.
+        for height in [584.0, 484.0] {
+            for kind in [Kind::App, Kind::Folder, Kind::Site] {
+                for id in [None, Some("a".to_string())] {
+                    let mut form = FormPage::new(Draft::new(kind, String::new()), "", &[]);
+                    form.draft.id = id;
+                    let layout = form.layout(380.0, height, 80.0);
+                    let (top, step) = layout.checks;
+                    let bottom = layout.hotkey.bottom.max(top + step * 3.0);
+                    assert!(bottom <= height - 57.0 + 2.0, "{kind:?} {height} {bottom}");
+                    let lines = [layout.target, layout.name, layout.group];
+                    for pair in lines.windows(2) {
+                        // 이름표가 들어갈 자리.
+                        assert!(pair[1].top - pair[0].bottom >= 20.0);
+                    }
+                }
+            }
+        }
+    }
+}
