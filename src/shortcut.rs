@@ -89,7 +89,7 @@ mod tests {
         fs::create_dir(base.join("자료")).unwrap();
         fs::write(
             base.join("소개.url"),
-            "[InternetShortcut]\r\nURL=https://ham.hossam.kr/\r\n",
+            "[InternetShortcut]\r\nURL=https://hossam.kr/\r\n",
         )
         .unwrap();
         fs::write(base.join("위험.url"), "URL=file:///C:/a.exe\r\n").unwrap();
@@ -100,7 +100,7 @@ mod tests {
         };
         assert_eq!(read("a.exe"), (Kind::App, "a.exe".into(), "".into()));
         assert_eq!(read("자료"), (Kind::Folder, "자료".into(), "".into()));
-        let site = (Kind::Site, "https://ham.hossam.kr/".into(), "소개".into());
+        let site = (Kind::Site, "https://hossam.kr/".into(), "소개".into());
         assert_eq!(read("소개.url"), site);
         assert_eq!(read("위험.url").0, Kind::App);
     }

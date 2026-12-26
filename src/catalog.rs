@@ -150,7 +150,7 @@ mod tests {
                 {"type":"separator"},
                 {"type":"group","name":"도구","items":[{"type":"app","id":"z","name":"ZoomIt","path":"z.exe"}]}],
               "folders":[{"id":"here","name":"내 앱","path":"."}],
-              "sites":[{"id":"ham","name":"소개","url":"https://ham.hossam.kr/","group":"내 사이트"}]}"#,
+              "sites":[{"id":"ham","name":"소개","url":"https://hossam.kr/","group":"내 사이트"}]}"#,
         )
         .unwrap()
     }
@@ -170,7 +170,7 @@ mod tests {
         );
         assert!(list[0].line_after && !list[1].line_after);
         assert_eq!(list[2].detail(), "이 앱이 있는 폴더");
-        assert_eq!(list[3].detail(), "ham.hossam.kr");
+        assert_eq!(list[3].detail(), "hossam.kr");
     }
 
     #[test]

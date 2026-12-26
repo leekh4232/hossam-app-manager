@@ -172,14 +172,14 @@ mod tests {
 
     #[test]
     fn 웹_주소만_연다() {
-        assert!(web_address(" https://ham.hossam.kr ").is_ok());
+        assert!(web_address(" https://hossam.kr ").is_ok());
         assert!(web_address("HTTP://localhost:8080").is_ok());
         for bad in [
             r"C:\Windows\System32\cmd.exe",
             "file:///C:/a.exe",
             "javascript:alert(1)",
             "ms-settings://x",
-            "ham.hossam.kr",
+            "hossam.kr",
         ] {
             assert!(web_address(bad).is_err(), "{bad}");
         }

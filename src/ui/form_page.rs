@@ -95,7 +95,7 @@ impl FormPage {
         let text = match (index, self.draft.kind) {
             (TARGET, Kind::App) => "파일을 창에 끌어다 놓아도 됩니다",
             (TARGET, Kind::Folder) => "폴더를 창에 끌어다 놓아도 됩니다",
-            (TARGET, Kind::Site) => "예: ham.hossam.kr",
+            (TARGET, Kind::Site) => "예: hossam.kr",
             (NAME, Kind::App) => "비우면 파일 이름을 씁니다",
             (NAME, Kind::Folder) => "비우면 폴더 이름을 씁니다",
             (NAME, Kind::Site) => "비우면 주소를 씁니다",
