@@ -1,10 +1,28 @@
 //! 저장된 경로와 실제 경로 사이의 변환.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// 저장된 경로를 실제 절대 경로로 바꾼다. 상대 경로의 기준은 exe가 있는 폴더(`base`)다.
 pub fn resolve(base: &Path, stored: &str) -> PathBuf {
+    // 이름에 `%`를 쓴 파일이 실제로 있으면 환경 변수로 보지 않는다.
+    let plain = normalize(&base.join(stored));
+    if stored.contains('%') && on_drive(&plain) && plain.exists() {
+        return plain;
+    }
     normalize(&base.join(expand_env(stored)))
+}
+
+/// 네트워크 경로는 보기만 해도 그 서버에 로그인 정보를 보낼 수 있다.
+fn on_drive(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    )
+}
+
+/// 환경 변수가 들어 있어 그대로 저장해야 하는 경로인가.
+pub fn has_variable(base: &Path, stored: &str) -> bool {
+    resolve(base, stored) != normalize(&base.join(stored))
 }
 
 /// 절대 경로를 저장할 형태로 바꾼다. 폴더를 다른 PC로 옮겨도 동작하도록
@@ -75,7 +93,7 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn strip_prefix_ignore_case(path: &Path, prefix: &Path) -> Option<PathBuf> {
+pub(crate) fn strip_prefix_ignore_case(path: &Path, prefix: &Path) -> Option<PathBuf> {
     let mut parts = path.components();
     for expected in prefix.components() {
         let actual = parts.next()?;
@@ -127,6 +145,20 @@ mod tests {
             store(r"C:\Users\me\Apps2\a.exe"),
             r"%USERPROFILE%\Apps2\a.exe"
         );
+    }
+
+    #[test]
+    fn 이름에_퍼센트를_쓴_폴더는_그대로_찾는다() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let odd = base.join(r"%windir%\100% & #1 'a'");
+        assert_ne!(resolve(base, r"%windir%\100% & #1 'a'"), odd);
+        std::fs::create_dir_all(&odd).unwrap();
+        let stored = to_stored(base, &odd);
+        assert_eq!(resolve(base, &stored), odd);
+        assert!(!has_variable(base, &stored));
+        assert!(!has_variable(base, r"50%\a.exe"));
+        assert!(has_variable(base, r"%windir%\notepad.exe"));
     }
 
     #[test]

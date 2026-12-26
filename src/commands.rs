@@ -39,17 +39,10 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     let base = exe.parent().context("프로그램 폴더를 알 수 없습니다")?;
     let store = Store::new(base);
     match args.first().map(String::as_str) {
-        // --tray는 창을 열지 않고 트레이에서 시작한다.
-        None | Some("--tray" | selfupdate::FLAG) => {
-            let Some(only) = ui::SingleInstance::claim(args.is_empty())? else {
+        None | Some("--tray" | "--no-auto-run" | selfupdate::FLAG) => {
+            let start = start_mode(args);
+            let Some(only) = ui::SingleInstance::claim(start == ui::Start::Normal)? else {
                 return Ok(ExitCode::SUCCESS);
-            };
-            let start = match args.first().map(String::as_str) {
-                None => ui::Start::Normal,
-                Some(selfupdate::FLAG) => ui::Start::Updated {
-                    show: !args.iter().any(|arg| arg == "--tray"),
-                },
-                Some(_) => ui::Start::Tray,
             };
             let updated = matches!(start, ui::Start::Updated { .. });
             if !updated {
@@ -59,7 +52,10 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 dialog::warning(is_quiet(args), &text);
             }
             // PStart에서 막 옮겼으면 그 앱들은 PStart가 이미 실행했을 수 있다.
-            let imported = first_run(&store)?;
+            let imported = first_run(&store).unwrap_or_else(|error| {
+                dialog::error(false, &format!("{error:#}"));
+                false
+            });
             let skip = args.iter().any(|arg| arg == "--no-auto-run");
             let auto_run = !imported && !skip && !updated;
             if let Some(next) = ui::run(store, exe.clone(), start, auto_run)? {
@@ -83,17 +79,36 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     }
 }
 
+/// `--tray`는 창을 열지 않고 트레이에서 시작한다.
+fn start_mode(args: &[String]) -> ui::Start {
+    let has = |name: &str| args.iter().any(|arg| arg == name);
+    if has(selfupdate::FLAG) {
+        ui::Start::Updated {
+            show: !has("--tray"),
+        }
+    } else if has("--tray") {
+        ui::Start::Tray
+    } else {
+        ui::Start::Normal
+    }
+}
+
 /// 받아 둔 새 버전으로 바꾼다. 켜지지 않으면 이유를 알리고 이전 버전을 다시 켠다.
 fn replace_self(store: &Store, exe: &Path, next: ui::Next) -> Result<()> {
     let Err(error) = selfupdate::switch(store, exe, next.show) else {
         return Ok(());
     };
-    // 같은 버전을 다시 권하지 않는다.
-    let mut state = store.load_state()?;
-    let record = state.apps.entry(selfupdate::ID.into()).or_default();
-    record.skipped = next.version;
-    store.save_state(&state)?;
-    std::process::Command::new(exe).spawn()?;
+    // 같은 버전을 다시 권하지 않는다. 적지 못해도 이전 버전은 다시 켠다.
+    if let Ok((mut state, _)) = store.load_state() {
+        let record = state.apps.entry(selfupdate::ID.into()).or_default();
+        record.skipped = next.version;
+        let _ = store.save_state(&state);
+    }
+    // 함께 실행할 앱은 이미 켰다.
+    std::process::Command::new(exe)
+        .arg("--no-auto-run")
+        .args((!next.show).then_some("--tray"))
+        .spawn()?;
     dialog::error(false, &format!("{error:#}"));
     Ok(())
 }
@@ -155,7 +170,7 @@ fn make_backup(base: &Path, exe: &Path, args: &[String]) -> Result<ExitCode> {
             "--quiet" => {}
             "--zip" => zip = true,
             "--out-dir" => out_dir = std::path::absolute(paths::expand_env(next()?))?,
-            "--exclude" => options.exclude.push(next()?.clone()),
+            "--exclude" => options.exclude(next()?)?,
             "--include-ssh" => options.include_ssh(),
             "--include-vscode-data" => options.include_vscode_data(),
             other => bail!("알 수 없는 옵션입니다: {other}"),
@@ -271,4 +286,23 @@ pub fn list(lines: &[String]) -> String {
 
 pub fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 시작_옵션을_함께_읽는다() {
+        let mode = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|x| x.to_string()).collect();
+            start_mode(&args)
+        };
+        assert!(mode(&[]) == ui::Start::Normal);
+        assert!(mode(&["--no-auto-run"]) == ui::Start::Normal);
+        assert!(mode(&["--no-auto-run", "--tray"]) == ui::Start::Tray);
+        assert!(mode(&["--tray", "--no-auto-run"]) == ui::Start::Tray);
+        assert!(mode(&[selfupdate::FLAG]) == ui::Start::Updated { show: true });
+        assert!(mode(&[selfupdate::FLAG, "--tray"]) == ui::Start::Updated { show: false });
+    }
 }

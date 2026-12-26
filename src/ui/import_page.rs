@@ -36,13 +36,16 @@ impl ImportPage {
     }
 
     pub fn set_source(&mut self, source: usize) {
+        if source >= self.sources.len() {
+            return;
+        }
         self.source = source;
         self.picked.clear();
         self.count = (0, 0);
         self.scroll.offset = 0.0;
     }
 
-    fn folders(&self) -> &[bookmarks::Folder] {
+    pub fn folders(&self) -> &[bookmarks::Folder] {
         self.sources
             .get(self.source)
             .map_or(&[], |source| &source.folders)
@@ -53,6 +56,9 @@ impl ImportPage {
     }
 
     pub fn toggle(&mut self, index: usize, config: &Config) {
+        if index >= self.folders().len() {
+            return;
+        }
         if !self.picked.remove(&index) {
             self.picked.insert(index);
         }
@@ -118,20 +124,27 @@ impl ImportPage {
             .enumerate()
             .map(|(index, name)| (&**name, index == self.source, Action::Source(index)))
             .collect();
-        widgets::segments(ui, rect(16.0, 114.0, width - 32.0, 38.0), &tabs);
+        // 프로필이 많으면 이름이 보이게 여러 줄로 나눈다.
+        let mut y = 114.0;
+        for line in tabs.chunks(3) {
+            widgets::segments(ui, rect(16.0, y, width - 32.0, 38.0), line);
+            y += 42.0;
+        }
+        let top = y + 14.0;
 
-        widgets::label(ui, "가져올 폴더", 170.0, width);
+        widgets::label(ui, "가져올 폴더", top, width);
         let text = if self.all() {
             "모두 풀기"
         } else {
             "모두 고르기"
         };
         let size = ui.button_width(text);
-        let area = rect(width - 16.0 - size, 164.0, size, 30.0);
+        let area = rect(width - 16.0 - size, top - 6.0, size, 30.0);
         ui.button(area, text, false, Action::PickAll);
 
         let count = self.folders().len();
-        let area = rect(8.0, 202.0, width - 16.0, (height - 57.0 - 202.0).max(0.0));
+        let top = top + 32.0;
+        let area = rect(8.0, top, width - 16.0, (height - 57.0 - top).max(0.0));
         self.scroll.place(area, ROW * count as f32 + 8.0);
         ui.clip(Some(area));
         for (index, folder) in self.folders().iter().enumerate() {

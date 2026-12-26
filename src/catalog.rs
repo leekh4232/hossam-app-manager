@@ -119,10 +119,50 @@ pub fn matches(entry: &Entry, query: &str) -> bool {
 }
 
 fn flat(text: &str) -> String {
-    text.chars()
+    compose(text)
+        .chars()
         .filter(|ch| !ch.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// 맥에서 만든 이름처럼 자모로 풀린 한글을 음절로 모으고, 입력기가 합친 겹자음을 푼다.
+fn compose(text: &str) -> String {
+    const PAIRS: [(char, &str); 11] = [
+        ('ㄳ', "ㄱㅅ"),
+        ('ㄵ', "ㄴㅈ"),
+        ('ㄶ', "ㄴㅎ"),
+        ('ㄺ', "ㄹㄱ"),
+        ('ㄻ', "ㄹㅁ"),
+        ('ㄼ', "ㄹㅂ"),
+        ('ㄽ', "ㄹㅅ"),
+        ('ㄾ', "ㄹㅌ"),
+        ('ㄿ', "ㄹㅍ"),
+        ('ㅀ', "ㄹㅎ"),
+        ('ㅄ', "ㅂㅅ"),
+    ];
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some((_, pair)) = PAIRS.iter().find(|pair| pair.0 == ch) {
+            out.push_str(pair);
+            continue;
+        }
+        // 초성, 중성, 종성 자모가 이어지면 한 음절이다.
+        let mut after = |first: u32, last: u32| {
+            let next = chars.next_if(|ch| (first..=last).contains(&(*ch as u32)));
+            next.map(|ch| ch as u32 - first)
+        };
+        let syllable = match ch as u32 {
+            lead @ 0x1100..=0x1112 => after(0x1161, 0x1175).map(|vowel| {
+                let tail = after(0x11a8, 0x11c2).map_or(0, |tail| tail + 1);
+                0xac00 + ((lead - 0x1100) * 21 + vowel) * 28 + tail
+            }),
+            _ => None,
+        };
+        out.push(syllable.and_then(char::from_u32).unwrap_or(ch));
+    }
+    out
 }
 
 /// 한글 음절을 초성으로 바꾼다. 다른 글자는 그대로 둔다.
@@ -188,6 +228,24 @@ mod tests {
         assert_eq!(find("hossam"), ["ham"]);
         assert!(find("p.exe").is_empty());
         assert!(find(" ").is_empty());
+    }
+
+    #[test]
+    fn 합쳐진_초성과_풀린_한글로도_찾는다() {
+        let entry = |name: &str| Entry {
+            name: name.into(),
+            ..entries(&config())[0].clone()
+        };
+        // 입력기는 ㄱㅅ을 이어 치면 ㄳ으로 합친다.
+        assert!(matches(&entry("강사 자료"), "ㄳ"));
+        assert!(matches(&entry("한글 도구"), "ㅎㄱ"));
+        let mac =
+            "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af} \u{1103}\u{1169}\u{1100}\u{116e}";
+        assert_eq!(compose(mac), "한글 도구");
+        for query in ["한글", "ㅎㄱㄷㄱ", "도구"] {
+            assert!(matches(&entry(mac), query), "{query}");
+        }
+        assert!(matches(&entry("한글 도구"), mac));
     }
 
     #[test]

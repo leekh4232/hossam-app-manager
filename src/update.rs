@@ -50,8 +50,12 @@ fn known(file: &str) -> Option<Update> {
             source: Source::VsCode,
             ..Update::default()
         },
+        // ZoomIt.exe를 켜면 PC에 맞는 exe가 대신 남는다.
         "zoomit.exe" | "zoomit64.exe" => Update {
             source: Source::Sysinternals,
+            helpers: ["ZoomIt.exe", "ZoomIt64.exe", "ZoomIt64a.exe"]
+                .map(String::from)
+                .into(),
             ..Update::default()
         },
         "notepad4.exe" => github("zufuliu/notepad4", "Notepad4_i18n_x64_*.zip", &["*.ini"]),
@@ -392,23 +396,42 @@ struct VsCodeRelease {
     sha256hash: String,
 }
 
+/// VS Code 폴더마다 든 `product.json`.
+#[derive(Deserialize)]
+struct Product {
+    commit: String,
+    #[serde(default)]
+    quality: String,
+    #[serde(default)]
+    version: String,
+}
+
+const PRODUCT: &str = r"resources\app\product.json";
+
+/// `dir` 바로 아래의 `name`이 VS Code의 `resources`나 버전 폴더인가.
+/// 버전 폴더의 이름은 커밋의 앞부분이다. 사용자가 둔 다른 VS Code는 이름이 달라 남는다.
+pub fn is_vscode_part(dir: &Path, name: &Path) -> bool {
+    let read = |path: PathBuf| -> Option<Product> {
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    };
+    if name.as_os_str().eq_ignore_ascii_case("resources") {
+        return read(dir.join(PRODUCT)).is_some();
+    }
+    let name = name.to_string_lossy();
+    name.len() >= 7
+        && read(dir.join(&*name).join(PRODUCT)).is_some_and(|x| x.commit.starts_with(&*name))
+}
+
 /// 설치된 커밋, 채널(stable, insider), 버전.
 fn vscode_build(dir: &Path) -> Result<(String, String, String)> {
-    #[derive(Deserialize)]
-    struct Product {
-        commit: String,
-        #[serde(default)]
-        quality: String,
-        #[serde(default)]
-        version: String,
-    }
     // 버전마다 이름이 다른 폴더에 들어 있다. 옛 폴더가 남아 있으면 가장 새것을 쓴다.
     let mut places = vec![dir.to_path_buf()];
-    places.extend(fs::read_dir(dir)?.flatten().map(|entry| entry.path()));
+    let names = fs::read_dir(dir)?.flatten().map(|entry| entry.file_name());
+    let versions = names.filter(|name| is_vscode_part(dir, Path::new(name)));
+    places.extend(versions.map(|name| dir.join(name)));
     let newest = places
         .into_iter()
-        .filter(|place| !place.ends_with("data"))
-        .map(|place| place.join(r"resources\app\product.json"))
+        .map(|place| place.join(PRODUCT))
         .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
         .max();
     let (_, path) = newest.context("VS Code 폴더가 아닙니다.")?;

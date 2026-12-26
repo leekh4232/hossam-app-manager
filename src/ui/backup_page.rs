@@ -16,7 +16,7 @@ use super::{
     app::{Action, Event, Notifier},
     canvas::{Align, Font, rect},
     surface::Surface,
-    widgets::{self, Choice},
+    widgets::{self, Choice, Scroll},
 };
 use crate::commands::{list, megabytes};
 
@@ -32,6 +32,9 @@ pub struct BackupPage {
     size: Option<u64>,
     progress: (u64, u64, String),
     state: State,
+    /// 끝난 결과를 아직 화면에 보여 주지 않았다.
+    unseen: bool,
+    pub scroll: Scroll,
 }
 
 enum State {
@@ -59,14 +62,17 @@ impl BackupPage {
             size: None,
             progress: Default::default(),
             state: State::Form,
+            unseen: false,
+            scroll: Scroll::default(),
         }
     }
 
-    /// 화면을 열 때마다 부른다. 진행 중이면 그 상태를 그대로 보여 준다.
+    /// 화면을 열 때마다 부른다. 진행 중이거나 결과를 아직 보지 못했으면 그대로 보여 준다.
     pub fn open(&mut self, notifier: Notifier) {
-        if self.running() {
+        if self.running() || self.unseen {
             return;
         }
+        self.scroll.offset = 0.0;
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
         self.output = home
             .unwrap_or_else(|| self.base.clone())
@@ -142,6 +148,8 @@ impl BackupPage {
         } else {
             State::Done(result)
         };
+        self.unseen = !quiet;
+        self.scroll.offset = 0.0;
         !quiet
     }
 
@@ -163,8 +171,9 @@ impl BackupPage {
         }
     }
 
-    pub fn draw(&self, ui: &mut Surface, width: f32, height: f32) {
+    pub fn draw(&mut self, ui: &mut Surface, width: f32, height: f32) {
         let theme = ui.theme;
+        self.unseen = false;
         let (heading, note) = match &self.state {
             State::Form => (
                 "앱 폴더 백업",
@@ -181,26 +190,27 @@ impl BackupPage {
             State::Done(Err(_)) => ("백업하지 못했습니다", "이전 백업 파일은 그대로 있습니다."),
         };
         widgets::heading(ui, heading, note, width);
-        let line = |y: f32, height: f32| rect(16.0, y, width - 32.0, height);
+        let paragraph = |ui: &Surface, text: &str, top: f32| {
+            let size = ui.canvas.height(text, Font::Body, width - 32.0);
+            let area = rect(16.0, top, width - 32.0, size);
+            ui.canvas.paragraph(text, Font::Body, area, theme.ink);
+            top + size
+        };
 
-        let top = 118.0;
-        match &self.state {
+        // 화면 배율이 크면 창이 낮아 다 들어가지 않는다.
+        let area = rect(0.0, 112.0, width, (height - 57.0 - 112.0).max(0.0));
+        ui.clip(Some(area));
+        let start = area.top - self.scroll.offset;
+        let top = start + 6.0;
+        let bottom = match &self.state {
             State::Form => self.draw_form(ui, width, top),
             State::Running(_) => self.draw_progress(ui, width, top),
-            State::Done(Ok(report)) => {
-                let text = self.report_text(report);
-                ui.canvas
-                    .paragraph(&text, Font::Body, line(top, height - top - 70.0), theme.ink);
-            }
-            State::Done(Err(message)) => {
-                ui.canvas.paragraph(
-                    message,
-                    Font::Body,
-                    line(top, height - top - 70.0),
-                    theme.ink,
-                );
-            }
-        }
+            State::Done(Ok(report)) => paragraph(ui, &self.report_text(report), top),
+            State::Done(Err(message)) => paragraph(ui, message, top),
+        };
+        ui.clip(None);
+        self.scroll.place(area, bottom + 8.0 - start);
+        self.scroll.draw(ui, width);
 
         // 오른쪽 단추부터 적는다.
         let buttons: &[(&str, bool, Action)] = match &self.state {
@@ -225,7 +235,8 @@ impl BackupPage {
         widgets::footer(ui, width, height, (&note, theme.sub), buttons);
     }
 
-    fn draw_form(&self, ui: &mut Surface, width: f32, top: f32) {
+    /// 내용의 아래쪽 위치를 돌려준다.
+    fn draw_form(&self, ui: &mut Surface, width: f32, top: f32) -> f32 {
         let theme = ui.theme;
         widgets::label(ui, "저장할 곳", top, width);
         let size = ui.button_width("바꾸기");
@@ -284,11 +295,12 @@ impl BackupPage {
         }
         if !extras.is_empty() {
             widgets::label(ui, "추가로 넣을 것", y + 16.0, width);
-            widgets::choices(ui, width, y + 42.0, false, extras);
+            y = widgets::choices(ui, width, y + 42.0, false, extras);
         }
+        y
     }
 
-    fn draw_progress(&self, ui: &mut Surface, width: f32, top: f32) {
+    fn draw_progress(&self, ui: &mut Surface, width: f32, top: f32) -> f32 {
         let theme = ui.theme;
         let (done, total, name) = &self.progress;
         let (ratio, text) = if *total == 0 {
@@ -309,6 +321,7 @@ impl BackupPage {
         let area = rect(16.0, top + 48.0, full, 20.0);
         ui.canvas
             .text(name, Font::Note, area, theme.sub, Align::Left);
+        area.bottom
     }
 
     fn report_text(&self, report: &Report) -> String {

@@ -1,12 +1,13 @@
 //! 새 버전을 받아 확인하고 바꿔 끼운다. 옛 파일은 다 바꿀 때까지만 남겨 둔다.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -18,11 +19,12 @@ use crate::{
     model::{Installed, Release, Source},
     net,
     store::{BACKUP_DIR, Store},
-    update::{Target, glob},
+    update::{self, Target, glob},
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const UNDO: &str = "undo.json";
+const STOPPED: &str = "중지했습니다";
 
 /// 앱이 켜져 있어 바꾸지 않았다.
 #[derive(Debug)]
@@ -60,9 +62,19 @@ fn working_all(store: &Store) -> PathBuf {
     store.data_dir().join(BACKUP_DIR).join("apps")
 }
 
-/// 바꾸는 동안 옛 파일을 두는 곳. id에는 점이 들어가지 않아 이름이 겹치지 않는다.
+/// 바꾸는 동안 옛 파일을 두는 곳.
 fn working(store: &Store, id: &str) -> PathBuf {
-    working_all(store).join(format!("{id}.working"))
+    working_all(store).join(format!("{}.working", folder_name(id)))
+}
+
+/// id로 만든 폴더 이름. 손으로 고친 id가 `..`이나 `con`이어도 다른 폴더를 가리키지 않는다.
+fn folder_name(id: &str) -> String {
+    let safe = id.chars().map(|ch| match ch {
+        '-' | '_' => ch.to_string(),
+        _ if ch.is_alphanumeric() => ch.to_string(),
+        _ => format!("%{:x}", ch as u32),
+    });
+    format!("app-{}", safe.collect::<String>())
 }
 
 /// 도중에 끊긴 작업을 처음 상태로 돌리고, 남은 옛 파일을 지운다. 프로그램을 켤 때 한 번 부른다.
@@ -100,7 +112,9 @@ pub fn blocks(target: &Target, running: &Path) -> bool {
     let Some(dir) = target.exe.parent() else {
         return false;
     };
-    let Some(root) = running.ancestors().skip(1).find(|x| same_path(x, dir)) else {
+    let find = |dir: &Path| running.ancestors().skip(1).find(|x| same_path(x, dir));
+    // 연결 폴더로 등록했어도 실행 중인 프로그램의 경로는 실제 폴더로 나온다.
+    let Some(root) = find(dir).or_else(|| find(&exe::real_path(dir)?)) else {
         return false;
     };
     let rest = running.strip_prefix(root).unwrap_or(running);
@@ -110,6 +124,17 @@ pub fn blocks(target: &Target, running: &Path) -> bool {
 
 pub fn busy(target: &Target) -> bool {
     exe::running().iter().any(|(_, path)| blocks(target, path))
+}
+
+/// 함께 바꿀 exe 가운데 켜져 있는 것. 등록한 exe가 아니어서 `busy`로는 알 수 없다.
+fn running_item(dir: &Path, items: &[PathBuf]) -> Option<PathBuf> {
+    let is_exe = |item: &&PathBuf| {
+        item.extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+    };
+    let exes: Vec<PathBuf> = items.iter().filter(is_exe).map(|x| dir.join(x)).collect();
+    let mut running = exe::running().into_iter().map(|(_, path)| path);
+    running.find(|path| exes.iter().any(|exe| same_path(path, exe)))
 }
 
 pub fn install(
@@ -122,7 +147,10 @@ pub fn install(
         return Err(Busy.into());
     }
     recover(&working(store, &target.id))?;
-    let work = store.data_dir().join("update").join(&target.id);
+    let work = store
+        .data_dir()
+        .join("update")
+        .join(folder_name(&target.id));
     clear(&work)?;
     fs::create_dir_all(&work)?;
     let result = (|| {
@@ -135,7 +163,16 @@ pub fn install(
         if !release.sha256.is_empty() && release.sha256 != hash {
             bail!("받은 파일이 게시된 해시와 다릅니다. 설치하지 않았습니다.");
         }
-        let package = Package::open(&file, &release.file, &work, target)?;
+        // 압축을 푸는 동안에도 중지할 수 있다. 화면에는 가끔만 알린다.
+        let mut last = Instant::now();
+        let mut go = || {
+            if last.elapsed() < Duration::from_millis(100) {
+                return true;
+            }
+            last = Instant::now();
+            progress(release.size, release.size)
+        };
+        let package = Package::open(&file, &release.file, &work, target, &mut go)?;
         if signed && !exe::signed_by_microsoft(&package.dir.join(&package.exe)) {
             bail!("Microsoft의 디지털 서명을 확인하지 못했습니다. 설치하지 않았습니다.");
         }
@@ -143,9 +180,16 @@ pub fn install(
         if busy(target) {
             return Err(Busy.into());
         }
-        // 압축을 푸는 동안 중지했을 수 있다. 바꾸기 시작하면 끝까지 한다.
+        let dir = target.exe.parent().context("폴더가 없습니다")?;
+        if let Some(path) = running_item(dir, &package.items) {
+            bail!(
+                "같은 묶음에 든 {}이(가) 켜져 있어 바꾸지 않았습니다. 닫고 다시 해 보세요.",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        // 바꾸기 시작하면 끝까지 한다.
         if !progress(release.size, release.size) {
-            bail!("중지했습니다");
+            bail!(STOPPED);
         }
         put(store, target, release, &package)
     })();
@@ -158,12 +202,19 @@ struct Package {
     dir: PathBuf,
     /// `dir` 기준의 exe 이름.
     exe: PathBuf,
-    /// 넣을 파일이나 폴더. `dir` 기준이다.
+    /// 넣을 파일. `dir` 기준이다.
     items: Vec<PathBuf>,
 }
 
 impl Package {
-    fn open(file: &Path, name: &str, work: &Path, target: &Target) -> Result<Self> {
+    /// `go`가 `false`면 중지한다.
+    fn open(
+        file: &Path,
+        name: &str,
+        work: &Path,
+        target: &Target,
+        go: &mut dyn FnMut() -> bool,
+    ) -> Result<Self> {
         let dir = work.join("new");
         fs::create_dir_all(&dir)?;
         let own = target.exe.file_name().context("파일 이름이 없습니다")?;
@@ -187,9 +238,9 @@ impl Package {
             });
         }
         if lower.ends_with(".zip") {
-            unzip(file, &dir)?;
+            unzip(file, &dir, go)?;
         } else if lower.ends_with(".7z") {
-            untar(file, &dir)?;
+            untar(file, &dir, go)?;
         } else {
             bail!("지원하지 않는 압축 형식입니다: {name}");
         }
@@ -206,24 +257,20 @@ impl Package {
             .min_by_key(|path| path.components().count())
             .with_context(|| format!("받은 파일에 {}이(가) 없습니다", own.to_string_lossy()))?;
         let root = exe.parent().unwrap_or(Path::new("")).to_path_buf();
-        let items = if whole(target) {
-            children(&dir.join(&root))?
-        } else {
-            let inside = files
-                .iter()
-                .filter_map(|path| path.strip_prefix(&root).ok());
-            inside.map(Path::to_path_buf).collect()
-        };
+        let inside = files
+            .iter()
+            .filter_map(|path| path.strip_prefix(&root).ok());
         Ok(Self {
             exe: PathBuf::from(exe.file_name().unwrap_or(own)),
+            items: inside.map(Path::to_path_buf).collect(),
             dir: dir.join(root),
-            items,
         })
     }
 }
 
-fn unzip(file: &Path, dir: &Path) -> Result<()> {
+fn unzip(file: &Path, dir: &Path, go: &mut dyn FnMut() -> bool) -> Result<()> {
     let mut zip = ZipArchive::new(fs::File::open(file)?).context("압축 파일을 열지 못했습니다")?;
+    let mut buffer = vec![0; 1 << 16];
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
         let path = entry
@@ -238,24 +285,55 @@ fn unzip(file: &Path, dir: &Path) -> Result<()> {
             continue;
         }
         fs::create_dir_all(path.parent().unwrap_or(dir))?;
-        io::copy(&mut entry, &mut fs::File::create(&path)?)?;
+        let mut out = fs::File::create(&path)?;
+        loop {
+            if !go() {
+                bail!(STOPPED);
+            }
+            match entry.read(&mut buffer)? {
+                0 => break,
+                length => out.write_all(&buffer[..length])?,
+            }
+        }
     }
     Ok(())
 }
 
 /// Windows에 든 tar.exe는 7z도 풀고, 폴더 밖을 가리키는 경로를 거부한다.
-fn untar(file: &Path, dir: &Path) -> Result<()> {
+fn untar(file: &Path, dir: &Path, go: &mut dyn FnMut() -> bool) -> Result<()> {
     let windir = std::env::var_os("WINDIR").context("Windows 폴더를 알 수 없습니다")?;
-    let output = Command::new(Path::new(&windir).join(r"System32\tar.exe"))
+    let mut child = Command::new(Path::new(&windir).join(r"System32\tar.exe"))
         .arg("-xf")
         .arg(file)
         .arg("-C")
         .arg(dir)
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("Windows의 tar.exe를 실행하지 못했습니다")?;
-    if !output.status.success() {
-        let text = String::from_utf8_lossy(&output.stderr);
+    // 오류가 많아도 tar가 출력에 막히지 않게 따로 읽는다.
+    let stderr = child.stderr.take();
+    let reader = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.map(|mut stderr| stderr.read_to_end(&mut text));
+        text
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if !go() {
+            let _ = child.kill();
+            child.wait()?;
+            bail!(STOPPED);
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    if !status.success() {
+        let text = reader.join().unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
         bail!(
             "압축을 풀지 못했습니다. {}",
             text.lines().next().unwrap_or("")
@@ -292,24 +370,24 @@ fn put(store: &Store, target: &Target, release: &Release, package: &Package) -> 
     if package.items.len() > 1 && same_path(dir, store.base()) {
         bail!("여러 파일로 된 앱은 자기 폴더에 따로 있어야 업데이트할 수 있습니다.");
     }
-    let placed: Vec<PathBuf> = package
-        .items
-        .iter()
-        .filter(|item| !protected(target, item) || !dir.join(item).exists())
-        .cloned()
-        .collect();
-    let mut moved: Vec<PathBuf> = if whole(target) {
-        children(dir)?
+    // 대소문자만 다른 이름은 Windows에서 같은 파일이다.
+    let renamed = !package.exe.as_os_str().eq_ignore_ascii_case(&own);
+    let (placed, mut moved) = if whole(target) {
+        plan_vscode(dir, package)?
     } else {
-        placed.clone()
+        let placed = package
+            .items
+            .iter()
+            .filter(|item| !protected(target, item) || !dir.join(item).exists());
+        let placed: Vec<PathBuf> = placed.cloned().collect();
+        (placed.clone(), placed)
     };
-    if package.exe != own {
-        moved.push(own.clone());
+    if renamed {
+        moved.push(own);
     }
-    moved.retain(|item| !(whole(target) && protected(target, item)) && dir.join(item).exists());
+    moved.retain(|item| dir.join(item).exists());
 
     let old = working(store, &target.id);
-    let renamed = package.exe != own;
     swap(
         &old,
         &Undo {
@@ -342,13 +420,57 @@ fn put(store: &Store, target: &Target, release: &Release, package: &Package) -> 
     }
 }
 
+/// VS Code에서 넣을 것과 치울 것. VS Code의 것으로 확인한 것만 치우고, 사용자가 둔 다른 파일은 남긴다.
+fn plan_vscode(dir: &Path, package: &Package) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut moved: Vec<PathBuf> = children(dir)?
+        .into_iter()
+        .filter(|name| update::is_vscode_part(dir, name))
+        .collect();
+    let gone = |moved: &[PathBuf], item: &Path| {
+        let first = item.components().next().map(|x| x.as_os_str());
+        let same =
+            |x: &PathBuf| first.is_some_and(|first| x.as_os_str().eq_ignore_ascii_case(first));
+        moved.iter().any(same)
+    };
+    let mut placed = Vec::new();
+    for name in children(&package.dir)? {
+        let taken = dir.join(&name).exists();
+        if name.as_os_str().eq_ignore_ascii_case("data") && taken {
+            continue;
+        }
+        // 없던 폴더는 통째로 옮기고, 있던 폴더에는 파일마다 넣는다.
+        if !taken || gone(&moved, &name) || !package.dir.join(&name).is_dir() {
+            placed.push(name);
+        } else {
+            placed.extend(
+                package
+                    .items
+                    .iter()
+                    .filter(|x| x.starts_with(&name))
+                    .cloned(),
+            );
+        }
+    }
+    let mut same = placed.clone();
+    // 예전에는 버전 폴더에 든 것이 맨 위에 있었다. 남겨 두면 새 Code.exe가 옛 DLL을 읽는다.
+    for item in &package.items {
+        let mut parts = item.components();
+        let first = parts.next().map(|x| PathBuf::from(x.as_os_str()));
+        if first.is_some_and(|first| update::is_vscode_part(&package.dir, &first)) {
+            same.push(parts.as_path().into());
+        }
+    }
+    same.sort();
+    same.dedup();
+    same.retain(|item| !gone(&moved, item) && dir.join(item).is_file());
+    moved.extend(same);
+    Ok((placed, moved))
+}
+
 /// 사용자의 설정과 자료. 경로 전체나 맨 앞 폴더의 이름으로 비교한다.
 fn protected(target: &Target, item: &Path) -> bool {
     let first = item.components().next().map(|x| x.as_os_str());
     let first = first.unwrap_or_default().to_string_lossy();
-    if whole(target) {
-        return first.eq_ignore_ascii_case("data");
-    }
     let path = item.to_string_lossy();
     let name = item.file_name().unwrap_or_default().to_string_lossy();
     let keep = target.spec.keep.iter();
@@ -406,29 +528,41 @@ fn recover(old: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 파일이나 폴더를 옮긴다. 백신이 방금 만든 파일을 잠깐 잡고 있을 수 있어 몇 번 더 해 본다.
+/// 파일이나 폴더를 옮긴다.
 pub(crate) fn shift(from: &Path, to: &Path) -> io::Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
+    match retry(|| fs::rename(from, to)) {
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            copy(from, to)?;
+            if from.is_dir() {
+                fs::remove_dir_all(from)
+            } else {
+                fs::remove_file(from)
+            }
+        }
+        result => result,
+    }
+}
+
+/// 백신이나 동기화 프로그램이 파일을 잠깐 잡고 있을 수 있어 몇 번 더 해 본다.
+pub(crate) fn retry<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut tries = 0;
     loop {
-        match fs::rename(from, to) {
-            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                copy(from, to)?;
-                return if from.is_dir() {
-                    fs::remove_dir_all(from)
-                } else {
-                    fs::remove_file(from)
-                };
-            }
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && tries < 10 => {
+        match work() {
+            Err(error) if held(&error) && tries < 10 => {
                 tries += 1;
                 thread::sleep(Duration::from_millis(200));
             }
             result => return result,
         }
     }
+}
+
+/// 권한 없음, 공유 위반, 잠금 위반.
+fn held(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
@@ -486,18 +620,14 @@ mod tests {
     }
 
     /// 압축을 푼 결과처럼 꾸민다.
-    fn package(dir: &Path, files: &[&str], exe: &str, whole: bool) -> Package {
+    fn package(dir: &Path, files: &[&str], exe: &str) -> Package {
         for file in files {
             write(&dir.join(file), "새것");
         }
         Package {
             dir: dir.into(),
             exe: exe.into(),
-            items: if whole {
-                children(dir).unwrap()
-            } else {
-                files.iter().map(PathBuf::from).collect()
-            },
+            items: files.iter().map(PathBuf::from).collect(),
         }
     }
 
@@ -517,7 +647,7 @@ mod tests {
             r"plugins\new.js",
             r"lang\ko.txt",
         ];
-        let package = package(&temp.path().join("new"), &files, "a.exe", false);
+        let package = package(&temp.path().join("new"), &files, "a.exe");
         let done = put(&store, &target, &release(), &package).unwrap();
         assert!(done.renamed.is_none() && done.installed.version == "v2");
         assert_eq!(read(app.join("a.exe")), "새것");
@@ -529,22 +659,103 @@ mod tests {
     }
 
     #[test]
-    fn 통째로_바꿔도_data는_남는다() {
+    fn vscode는_자기_것만_바꾸고_사용자의_파일은_남긴다() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path());
         let app = temp.path().join("VSCode");
-        for file in ["Code.exe", r"c1\old.txt", r"data\settings.json"] {
+        const PRODUCT: &str = r"resources\app\product.json";
+        for file in [
+            "Code.exe",
+            "ffmpeg.dll",
+            r"locales\ko.pak",
+            r"bin\code.cmd",
+            r"bin\내 도구.cmd",
+            r"aaaaaaa111\old.txt",
+            r"data\settings.json",
+            r"내 자료\메모.txt",
+            "메모 100%.txt",
+            r"다른 VSCode\Code.exe",
+        ] {
             write(&app.join(file), "옛것");
         }
-        let target = target(app.join("Code.exe"), Source::VsCode, &[]);
-        let files = ["Code.exe", r"c2\new.txt"];
-        let package = package(&temp.path().join("new"), &files, "Code.exe", true);
-        put(&store, &target, &release(), &package).unwrap();
-        assert!(!app.join("c1").exists());
-        assert_eq!(read(app.join(r"c2\new.txt")), "새것");
-        assert_eq!(read(app.join(r"data\settings.json")), "옛것");
+        // 옛 버전 폴더, 예전 구조의 resources, 사용자가 복사해 둔 VS Code.
+        for place in ["aaaaaaa111", ".", "다른 VSCode"] {
+            let text = r#"{"commit":"aaaaaaa111222"}"#;
+            write(&app.join(place).join(PRODUCT), text);
+        }
+        // 대소문자를 다르게 등록해도 같은 파일이다.
+        let target = target(app.join("code.exe"), Source::VsCode, &[]);
+        let new = temp.path().join("new");
+        let files = [
+            "Code.exe",
+            r"bin\code.cmd",
+            r"bbbbbbb111\ffmpeg.dll",
+            r"bbbbbbb111\locales\ko.pak",
+            r"bbbbbbb111\resources\app\product.json",
+        ];
+        let package = package(&new, &files, "Code.exe");
+        write(
+            &new.join("bbbbbbb111").join(PRODUCT),
+            r#"{"commit":"bbbbbbb111222"}"#,
+        );
+        let done = put(&store, &target, &release(), &package).unwrap();
+        assert!(done.renamed.is_none());
+        for gone in ["aaaaaaa111", "resources", "ffmpeg.dll", r"locales\ko.pak"] {
+            assert!(!app.join(gone).exists(), "{gone}");
+        }
+        for file in ["Code.exe", r"bin\code.cmd", r"bbbbbbb111\ffmpeg.dll"] {
+            assert_eq!(read(app.join(file)), "새것", "{file}");
+        }
+        for file in [
+            r"bin\내 도구.cmd",
+            r"data\settings.json",
+            r"내 자료\메모.txt",
+            "메모 100%.txt",
+            r"다른 VSCode\Code.exe",
+        ] {
+            assert_eq!(read(app.join(file)), "옛것", "{file}");
+        }
         assert!(blocks(&target, &app.join(r"BIN\code-tunnel.exe")));
         assert!(!blocks(&target, &app.join(r"data\x\y.exe")));
+    }
+
+    #[test]
+    fn 연결_폴더로_등록한_vscode도_켜진_것을_안다() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = exe::real_path(temp.path()).unwrap().join("VSCode-1.9");
+        write(&real.join("Code.exe"), "옛것");
+        let link = temp.path().join("연결");
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let target = target(link.join("Code.exe"), Source::VsCode, &[]);
+        assert!(blocks(&target, &real.join("Code.exe")));
+        assert!(!blocks(&target, &real.join(r"data\x.exe")));
+    }
+
+    #[test]
+    fn 이상한_id도_작업_폴더_밖을_가리키지_않는다() {
+        for (id, name) in [
+            ("..", "app-%2e%2e"),
+            ("", "app-"),
+            ("con", "app-con"),
+            (r"a\b", "app-a%5cb"),
+            ("모두의-프린터", "app-모두의-프린터"),
+        ] {
+            assert_eq!(folder_name(id), name);
+        }
+    }
+
+    #[test]
+    fn 같은_묶음의_exe가_켜져_있으면_찾는다() {
+        let own = std::env::current_exe().unwrap();
+        let name = PathBuf::from(own.file_name().unwrap());
+        let dir = own.parent().unwrap();
+        assert!(running_item(dir, &["없는 것.exe".into(), name]).is_some());
+        assert!(running_item(dir, &["없는 것.exe".into(), "a.dll".into()]).is_none());
     }
 
     #[test]
@@ -569,7 +780,7 @@ mod tests {
         write(&temp.path().join("App_1.0.exe"), "옛것");
         let target = target(temp.path().join("App_1.0.exe"), Source::Github, &[]);
         let dir = temp.path().join("new");
-        let package = package(&dir, &["App_2.0.exe"], "App_2.0.exe", false);
+        let package = package(&dir, &["App_2.0.exe"], "App_2.0.exe");
         let done = put(&store, &target, &release(), &package).unwrap();
         let renamed = done.renamed.unwrap();
         assert_eq!(renamed, temp.path().join("App_2.0.exe"));
@@ -632,7 +843,7 @@ mod tests {
         let open = |names: &[&str], work: &str| {
             let work = temp.path().join(work);
             fs::create_dir_all(&work).unwrap();
-            Package::open(&make(names), "x.zip", &work, &target)
+            Package::open(&make(names), "x.zip", &work, &target, &mut || true)
         };
         let package = open(&["A-2.0/A.exe", "A-2.0/lang/ko.txt"], "1").unwrap();
         assert!(package.dir.ends_with("A-2.0"));
@@ -640,5 +851,19 @@ mod tests {
         assert!(open(&["b.exe"], "2").is_err());
         assert!(open(&["a.exe", "../밖.txt"], "3").is_err());
         assert!(!temp.path().join("밖.txt").exists());
+
+        // 압축을 푸는 도중에 중지한다.
+        let (work, mut left) = (temp.path().join("4"), 2);
+        fs::create_dir_all(&work).unwrap();
+        let file = make(&["1.txt", "2.txt", "a.exe"]);
+        let mut go = || {
+            left -= 1;
+            left > 0
+        };
+        let stopped = Package::open(&file, "x.zip", &work, &target, &mut go);
+        assert_eq!(stopped.err().unwrap().to_string(), STOPPED);
+        assert!(!work.join(r"new\a.exe").exists());
+        let stopped = Package::open(&file, "x.7z", &work, &target, &mut || false);
+        assert_eq!(stopped.err().unwrap().to_string(), STOPPED);
     }
 }

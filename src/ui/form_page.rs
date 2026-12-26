@@ -21,11 +21,13 @@ pub const ARGS: usize = 3;
 pub const GROUP: usize = 4;
 pub const SOURCE: usize = 5;
 
-/// 이름표와 입력 칸 한 줄의 높이.
-const BLOCK: f32 = 66.0;
+/// 이보다 낮은 창에서는 큰 제목을 빼고 줄을 좁힌다. 화면 배율이 클 때 창이 낮아진다.
+const LOW: f32 = 580.0;
 
 pub struct FormPage {
     pub draft: Draft,
+    /// 화면을 열 때의 내용. 바꾼 것이 있는지 본다.
+    pub opened: Draft,
     pub error: String,
     /// 이미 쓰는 그룹 이름. 종류마다 따로 보여 준다.
     groups: Vec<(Kind, String)>,
@@ -40,7 +42,8 @@ struct Layout {
     source: Option<Rect>,
     opener: Option<Rect>,
     hotkey: Rect,
-    checks: f32,
+    /// 선택 칸 첫 줄의 위치와 한 줄의 높이.
+    checks: (f32, f32),
 }
 
 impl FormPage {
@@ -53,10 +56,21 @@ impl FormPage {
             }
         }
         Self {
+            opened: draft.clone(),
             draft,
             error: error.into(),
             groups,
         }
+    }
+
+    /// 저장하지 않은 내용이 있다. 새 항목의 종류만 바꾼 것은 세지 않는다.
+    pub fn dirty(&self) -> bool {
+        let kind = self.draft.kind;
+        self.draft
+            != Draft {
+                kind,
+                ..self.opened.clone()
+            }
     }
 
     pub fn title(&self) -> &'static str {
@@ -105,12 +119,19 @@ impl FormPage {
         text.into()
     }
 
-    fn layout(&self, width: f32, browse: f32) -> Layout {
+    fn layout(&self, width: f32, height: f32, browse: f32) -> Layout {
         let app = self.draft.kind == Kind::App;
-        let top = if self.draft.id.is_some() { 90.0 } else { 136.0 };
+        let new = self.draft.id.is_none();
+        let low = height < LOW;
+        let (top, block) = match (low, new) {
+            (false, true) => (136.0, 66.0),
+            (false, false) => (90.0, 66.0),
+            (true, true) => (86.0, 55.0),
+            (true, false) => (46.0, 55.0),
+        };
         let full = width - 32.0;
         let half = (full - 12.0) / 2.0;
-        let line = |index: f32| top + BLOCK * index + 22.0;
+        let line = |index: f32| top + block * index + 22.0;
         let area = |index: f32| rect(16.0, line(index), full, 34.0);
         let mut target = area(0.0);
         let browse = (self.draft.kind != Kind::Site).then(|| {
@@ -129,7 +150,11 @@ impl FormPage {
                 group: rect(16.0, line(3.0), half, 34.0),
                 source: Some(rect(28.0 + half, line(3.0), half, 34.0)),
                 opener: None,
-                checks: after(3.0) + 38.0,
+                checks: if low {
+                    (after(3.0) + 33.0, 29.0)
+                } else {
+                    (after(3.0) + 38.0, 34.0)
+                },
             }
         } else {
             Layout {
@@ -141,14 +166,14 @@ impl FormPage {
                 source: None,
                 opener: Some(rect(16.0, after(3.0), full, 38.0)),
                 hotkey: rect(16.0, after(4.0) + 4.0, half, 34.0),
-                checks: 0.0,
+                checks: (0.0, 0.0),
             }
         }
     }
 
     /// 입력 컨트롤을 놓을 자리.
-    pub fn edits(&self, ui: &Surface, width: f32) -> Vec<(usize, Rect)> {
-        let layout = self.layout(width, ui.button_width("찾아보기"));
+    pub fn edits(&self, ui: &Surface, width: f32, height: f32) -> Vec<(usize, Rect)> {
+        let layout = self.layout(width, height, ui.button_width("찾아보기"));
         let mut edits = vec![
             (TARGET, layout.target),
             (NAME, layout.name),
@@ -168,7 +193,10 @@ impl FormPage {
             (true, Kind::Folder) => "폴더 편집",
             (true, Kind::Site) => "사이트 편집",
         };
-        widgets::heading(ui, title, "", width);
+        let low = height < LOW;
+        if !low {
+            widgets::heading(ui, title, "", width);
+        }
         if draft.id.is_none() {
             let tabs = [
                 ("앱", Kind::App),
@@ -176,10 +204,11 @@ impl FormPage {
                 ("사이트", Kind::Site),
             ];
             let tabs = tabs.map(|(text, tab)| (text, tab == kind, Action::FormKind(tab)));
-            widgets::segments(ui, rect(16.0, 88.0, width - 32.0, 38.0), &tabs);
+            let y = if low { 43.0 } else { 88.0 };
+            widgets::segments(ui, rect(16.0, y, width - 32.0, 38.0), &tabs);
         }
 
-        let layout = self.layout(width, ui.button_width("찾아보기"));
+        let layout = self.layout(width, height, ui.button_width("찾아보기"));
         let target = match kind {
             Kind::App => "실행 파일",
             Kind::Folder => "폴더 위치",
@@ -226,11 +255,12 @@ impl FormPage {
                 ),
             ];
             for (index, (text, on, action)) in checks.into_iter().enumerate() {
-                let y = layout.checks + 34.0 * index as f32;
-                let area = rect(10.0, y, width - 20.0, 32.0);
+                let (top, step) = layout.checks;
+                let y = top + step * index as f32;
+                let area = rect(10.0, y, width - 20.0, step - 2.0);
                 ui.hot(area, 4.0, action, false);
-                widgets::check_mark(ui, rect(16.0, y + 7.0, 18.0, 18.0), on, false);
-                let area = rect(44.0, y, width - 60.0, 32.0);
+                widgets::check_mark(ui, rect(16.0, y + step / 2.0 - 10.0, 18.0, 18.0), on, false);
+                let area = rect(44.0, y, width - 60.0, step - 2.0);
                 ui.canvas
                     .text(text, Font::Body, area, ui.theme.ink, Align::Left);
             }

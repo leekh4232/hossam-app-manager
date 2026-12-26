@@ -151,7 +151,7 @@ impl Panel {
         let (width, height) = self.ui.canvas.size();
         let mut edits = match (self.page, &self.form) {
             (Page::Main, _) => return vec![(0, rect(50.0, 54.0, width - 74.0, 20.0))],
-            (Page::Form, Some(form)) => form.edits(&self.ui, width),
+            (Page::Form, Some(form)) => form.edits(&self.ui, width, height),
             (Page::Feedback, _) => self.feedback.edits(&self.ui, width, height),
             _ => Vec::new(),
         };
@@ -262,7 +262,7 @@ impl Panel {
             y += 38.0;
             if self.tab == Kind::App {
                 y = self.draw_news(shared, width, y);
-                y = self.draw_frequent(shared, width, y);
+                y = self.draw_frequent(shared, width, y, height);
             }
         }
 
@@ -416,12 +416,16 @@ impl Panel {
         y + 48.0
     }
 
-    fn draw_frequent(&mut self, shared: &Shared, width: f32, y: f32) -> f32 {
+    fn draw_frequent(&mut self, shared: &Shared, width: f32, y: f32, full: f32) -> f32 {
         let theme = self.ui.theme;
         if !shared.list.iter().any(|entry| entry.kind == Kind::App) {
             return y;
         }
-        let top = catalog::frequent(&shared.list, &shared.config.frequent, &shared.state);
+        let mut top = catalog::frequent(&shared.list, &shared.config.frequent, &shared.state);
+        // 화면 배율이 커서 창이 낮으면 아래 목록이 보이게 한 줄만 둔다.
+        if full < 580.0 {
+            top.truncate(COLUMNS);
+        }
         widgets::label(&self.ui, "자주 쓰는 앱", y + 16.0, width);
         // 비어 있어도 앱을 끌어다 놓을 자리는 남긴다.
         let height = TILE * top.len().div_ceil(COLUMNS).max(1) as f32;
@@ -589,6 +593,7 @@ impl Panel {
             Page::Repos => Some(&mut self.repos.scroll),
             Page::Settings => Some(&mut self.settings.scroll),
             Page::Ai => Some(&mut self.ai.scroll),
+            Page::Backup => Some(&mut self.backup.scroll),
             Page::AiLog => Some(&mut self.ai_log.scroll),
             _ => None,
         }
@@ -596,7 +601,7 @@ impl Panel {
 
     /// Tab 키로 고른 자리가 스크롤에 가려져 있으면 보이게 한다.
     pub fn reveal_focus(&mut self) {
-        if !matches!(self.page, Page::Settings | Page::Ai) {
+        if !matches!(self.page, Page::Settings | Page::Ai | Page::Backup) {
             return;
         }
         let mut hits = self.ui.hits.iter();

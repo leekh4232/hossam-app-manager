@@ -34,6 +34,27 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// 화면을 연 뒤에 바꾼 칸만 `now`의 값으로 바꾼다. 대상과 종류는 그대로 둔다.
+    pub fn keep_edits(&mut self, opened: &Self, now: &Self) {
+        let texts = [
+            (&mut self.name, &opened.name, &now.name),
+            (&mut self.args, &opened.args, &now.args),
+            (&mut self.group, &opened.group, &now.group),
+            (&mut self.hotkey, &opened.hotkey, &now.hotkey),
+            (&mut self.source, &opened.source, &now.source),
+        ];
+        for (place, _, now) in texts.into_iter().filter(|(_, old, now)| old != now) {
+            place.clone_from(now);
+        }
+        self.run_on_startup |= now.run_on_startup;
+        self.hide_from_tray |= now.hide_from_tray;
+        self.auto_update |= now.auto_update;
+        if now.open_with != opened.open_with {
+            self.open_with = now.open_with;
+        }
+        self.browser = now.browser;
+    }
+
     pub fn new(kind: Kind, target: String) -> Self {
         Self {
             kind,
@@ -182,7 +203,7 @@ impl Draft {
             return Ok(url);
         }
         // 직접 적은 변수는 사용자의 뜻이니 그대로 둔다.
-        let stored = if text.contains('%') {
+        let stored = if paths::has_variable(base, text) {
             text.to_string()
         } else {
             paths::to_stored(base, &paths::resolve(base, text))
@@ -558,6 +579,50 @@ mod tests {
         assert_eq!(
             (&*saved.target, &*saved.name),
             ("https://www.rust-lang.org/learn", "rust-lang.org")
+        );
+    }
+
+    #[test]
+    fn 파일을_다시_끌어다_놓아도_쓰던_내용이_남는다() {
+        let opened = Draft {
+            name: "처음".into(),
+            args: "--a".into(),
+            ..Draft::new(Kind::App, "a.exe".into())
+        };
+        let mut now = opened.clone();
+        now.group = "도구".into();
+        now.run_on_startup = true;
+        let dropped = Draft {
+            name: "다음".into(),
+            ..Draft::new(Kind::App, "b.exe".into())
+        };
+        let mut merged = dropped.clone();
+        merged.keep_edits(&opened, &now);
+        // 손대지 않은 이름과 인자는 새로 놓은 파일의 것이다.
+        assert_eq!(
+            merged,
+            Draft {
+                group: "도구".into(),
+                run_on_startup: true,
+                ..dropped
+            }
+        );
+    }
+
+    #[test]
+    fn 이름에_퍼센트가_들어도_상대_경로로_저장한다() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("100% 앱.exe");
+        fs::write(&file, "").unwrap();
+        let draft = Draft::new(Kind::App, file.display().to_string());
+        let mut config = Config::default();
+        let id = draft.apply(dir.path(), &mut config).unwrap();
+        assert_eq!(find_app(&config, &id).unwrap().path, "100% 앱.exe");
+        let draft = Draft::new(Kind::App, r"%windir%\notepad.exe".into());
+        let id = draft.apply(dir.path(), &mut config).unwrap();
+        assert_eq!(
+            find_app(&config, &id).unwrap().path,
+            r"%windir%\notepad.exe"
         );
     }
 

@@ -732,6 +732,11 @@ fn open(id: &str) -> Done {
             name,
         ))
     })?;
+    if updates::opens_table(id) && manage::editing() {
+        bail!(
+            "사용자가 항목을 편집하는 중이라 저장소 표를 열지 않았습니다. 잠시 뒤에 다시 하세요."
+        );
+    }
     if !updates::open_repos(id) && !launch::open(&base, &config, id, false)? {
         bail!("사용자가 Windows의 확인 창에서 취소했습니다.");
     }

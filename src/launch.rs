@@ -29,14 +29,14 @@ pub fn open(base: &Path, config: &Config, id: &str, admin: bool) -> Result<bool>
         let dir = match &*app.work_dir {
             "" if target.is_dir() => target.clone(),
             "" => target.parent().unwrap_or(base).to_path_buf(),
-            dir => paths::resolve(base, dir),
+            dir => paths::resolve(base, dir.trim().trim_matches('"')),
         };
-        return execute_as(
-            admin,
-            &target.to_string_lossy(),
-            &paths::expand_env(&app.args),
-            &dir,
-        );
+        let file = if target.is_dir() {
+            folder(&target)
+        } else {
+            target.to_string_lossy().into_owned()
+        };
+        return execute_as(admin, &file, &paths::expand_env(&app.args), &dir);
     }
     if let Some(folder) = config.folders.iter().find(|x| x.id == id) {
         let target = paths::resolve(base, &folder.path);
@@ -61,7 +61,7 @@ pub fn open(base: &Path, config: &Config, id: &str, admin: bool) -> Result<bool>
 pub fn open_dir(base: &Path, config: &Config, target: &Path, with: OpenWith) -> Result<bool> {
     match with {
         // 저장소 표는 화면이 맡는다. 화면이 없으면 폴더를 연다.
-        OpenWith::Explorer | OpenWith::Repos => execute(&target.to_string_lossy(), "", target),
+        OpenWith::Explorer | OpenWith::Repos => execute(&folder(target), "", target),
         OpenWith::VsCode => {
             let code = find_vscode(base, config).context("VS Code를 찾지 못했습니다.")?;
             execute(&code.to_string_lossy(), &quote(target), target)
@@ -80,7 +80,13 @@ pub fn open_page(url: &str) -> Result<bool> {
 /// 항목이 든 폴더를 탐색기로 연다.
 pub fn open_folder(path: &Path) -> Result<bool> {
     check_exists(path)?;
-    execute(&path.to_string_lossy(), "", path)
+    execute(&folder(path), "", path)
+}
+
+/// 끝에 `\`를 붙인 폴더의 경로. 없으면 Windows가 `git` 폴더 대신 옆의 `git.cmd`를 실행한다.
+fn folder(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    format!(r"{}\", text.trim_end_matches('\\'))
 }
 
 /// 사이트 자리에 프로그램 경로나 `file:`, `javascript:` 주소를 넣어 실행하지 못하게 막는다.
@@ -191,6 +197,8 @@ mod tests {
         assert_eq!(url, r"https://a.com/%22%20--load-extension=C:\x");
         assert!(web_address("https://a.com/\0x").is_err());
         assert_eq!(quote(Path::new(r"D:\")), r#""D:\\""#);
+        assert_eq!(folder(Path::new(r"D:\")), r"D:\");
+        assert_eq!(folder(Path::new(r"D:\git")), r"D:\git\");
         assert_eq!(quote(Path::new(r"D:\내 자료")), r#""D:\내 자료""#);
     }
 

@@ -130,7 +130,10 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
         // 비밀번호를 물으면서 멈춰 있지 않게 한다. 저장된 로그인 정보만 쓴다.
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .env("SSH_ASKPASS_REQUIRE", "never")
+        // ssh는 물을 창을 띄우지 못하면 바로 실패한다. 없는 프로그램을 적지 않으면 Windows의 ssh는
+        // 보이지 않는 콘솔에 묻고 끝없이 기다린다.
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("SSH_ASKPASS", r"C:\hossam-app-manager\no-askpass")
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -148,6 +151,12 @@ fn reason(text: &str) -> &str {
     }
     if text.contains("terminal prompts disabled") || text.contains("Authentication failed") {
         return "로그인이 필요합니다. 터미널에서 git pull을 한 번 실행해 로그인해 주세요";
+    }
+    if text.contains("Host key verification failed") {
+        return "처음 접속하는 서버입니다. 터미널에서 git fetch를 한 번 실행해 서버를 확인해 주세요";
+    }
+    if text.contains("Permission denied (") {
+        return "SSH 키로 로그인하지 못했습니다. 터미널에서 git fetch를 한 번 실행해 확인해 주세요";
     }
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let marks = ["fatal:", "error:", "! ["];
@@ -274,6 +283,19 @@ mod tests {
         assert_eq!(status.problem().as_deref(), Some("분리된 HEAD"));
         let status = parse("# branch.oid abc\0# branch.head x\0# branch.upstream origin/x\0");
         assert!(!status.tracking);
+    }
+
+    #[test]
+    fn 실패한_이유를_고른다() {
+        let ssh = "ssh_askpass: exec(C:\\x): No such file or directory\r\n\
+            Host key verification failed.\r\nfatal: Could not read from remote repository.";
+        assert!(reason(ssh).starts_with("처음 접속하는"));
+        let key = "git@github.com: Permission denied (publickey).\nfatal: Could not read";
+        assert!(reason(key).starts_with("SSH 키로"));
+        let web = "error: cannot run C:\\x: No such file or directory\n\
+            fatal: could not read Username for 'https://a': terminal prompts disabled";
+        assert!(reason(web).starts_with("로그인이 필요합니다"));
+        assert_eq!(reason("힌트\nfatal: 까닭\n"), "fatal: 까닭");
     }
 
     #[test]

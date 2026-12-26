@@ -123,6 +123,33 @@ impl App {
 
 // ── 추가와 편집 ────────────────────────────────────────
 
+/// 편집 화면에 저장하지 않은 내용이 있다.
+pub fn editing() -> bool {
+    with(|app| {
+        let form = app.panel.form.as_ref();
+        app.panel.page == Page::Form && form.is_some_and(FormPage::dirty)
+    }) == Some(true)
+}
+
+/// 다른 화면으로 넘어가도 되면 `true`. 저장하지 않은 내용이 있으면 먼저 묻는다.
+pub fn leave_form() -> bool {
+    if !editing() {
+        return true;
+    }
+    show_panel();
+    if !dialog::confirm("편집하던 내용을 저장하지 않았습니다.\n\n버리고 넘어갈까요?")
+    {
+        return false;
+    }
+    // 이어지는 동작이 다시 묻지 않게 한다.
+    with(|app| {
+        if let Some(form) = &mut app.panel.form {
+            form.opened = form.draft.clone();
+        }
+    });
+    true
+}
+
 pub fn show_form(draft: Draft, error: &str) {
     let texts = [
         draft.target.clone(),
@@ -149,6 +176,9 @@ pub fn show_form(draft: Draft, error: &str) {
 }
 
 pub fn edit(id: &str, error: &str) {
+    if !leave_form() {
+        return;
+    }
     if let Some(draft) = with(|app| Draft::load(&app.shared.config, id)).flatten() {
         show_panel();
         show_form(draft, error);
@@ -356,8 +386,29 @@ pub fn dropped(drop: HDROP) {
         })
         .collect();
     if drafts.len() == 1 {
-        show_form(drafts.remove(0), "");
+        let dropped = drafts.remove(0);
+        // 새 항목을 쓰던 중이면 쓴 내용은 두고 대상만 바꾼다.
+        let written = with(|app| {
+            let form = app.panel.form.as_ref()?;
+            let new = app.panel.page == Page::Form && form.draft.id.is_none() && form.dirty();
+            new.then(|| (form.opened.clone(), form.draft.clone()))
+        });
+        let mut draft = dropped.clone();
+        if let Some((opened, now)) = written.flatten() {
+            draft.keep_edits(&opened, &now);
+        } else if !leave_form() {
+            return;
+        }
+        show_form(draft, "");
+        with(|app| {
+            if let Some(form) = &mut app.panel.form {
+                form.opened = dropped;
+            }
+        });
         focus_field(NAME);
+        return;
+    }
+    if !leave_form() {
         return;
     }
     // 여러 개면 화면을 거치지 않고 한꺼번에 넣는다.

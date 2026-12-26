@@ -194,6 +194,16 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     real(a).is_some_and(|a| real(b) == Some(a))
 }
 
+/// 연결 폴더와 `subst` 드라이브를 푼 실제 경로.
+pub fn real_path(path: &Path) -> Option<PathBuf> {
+    let path = fs::canonicalize(path).ok()?;
+    let text = path.to_string_lossy();
+    Some(match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}").into(),
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text).into(),
+    })
+}
+
 /// 실행 중인 앱의 창을 맨 위로 올린다. 창이 없으면 `false`.
 pub fn raise(is_it: impl Fn(&Path) -> bool) -> bool {
     let list = running().into_iter();

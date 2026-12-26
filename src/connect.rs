@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use crate::exe;
+use crate::{exe, install::retry};
 
 /// AI 프로그램의 설정에 적는 이름.
 pub const NAME: &str = "hossam-app-manager";
@@ -128,18 +128,25 @@ impl Places {
         }
     }
 
+    /// JSON 설정에 등록된 이 앱의 내용.
+    fn server(&self, client: Client) -> Option<Value> {
+        let text = fs::read_to_string(self.file(client)).ok()?;
+        let mut config: Value = serde_json::from_str(bare(&text)).ok()?;
+        let server = config.get_mut("mcpServers")?.get_mut(NAME)?.take();
+        server.is_object().then_some(server)
+    }
+
     fn state(&self, client: Client, exe: &Path) -> State {
-        let text = fs::read_to_string(self.file(client)).unwrap_or_default();
         let command = if client == Client::Codex {
+            let text = fs::read_to_string(self.file(client)).unwrap_or_default();
             let found = section(&text);
             found.map(|(start, end)| toml_command(&text[start..end]))
         } else {
-            let config: Value = serde_json::from_str(bare(&text)).unwrap_or_default();
-            let server = &config["mcpServers"][NAME];
-            server
-                .is_object()
-                .then(|| (server["args"] == json!(["--mcp"])).then(|| server["command"].as_str()))
-                .map(|command| command.flatten().map(String::from))
+            self.server(client).map(|server| {
+                let ours = server["args"] == json!(["--mcp"]);
+                ours.then(|| server["command"].as_str().map(String::from))
+                    .flatten()
+            })
         };
         match command {
             None => State::No,
@@ -151,11 +158,21 @@ impl Places {
     pub fn add(&self, client: Client, exe: &Path) -> Result<()> {
         match client {
             Client::ClaudeCode => {
-                if self.state(client, exe) != State::No {
+                let before = self.server(client);
+                if before.is_some() {
                     self.remove(client)?;
                 }
                 let exe = exe.to_string_lossy();
-                self.claude(&["add", "--scope", "user", NAME, "--", &exe, "--mcp"])?;
+                let args = ["add", "--scope", "user", NAME, "--", &exe, "--mcp"];
+                if let Err(error) = self.claude(&args) {
+                    // 새로 넣지 못했으면 있던 등록을 되돌린다.
+                    if let Some(before) = before {
+                        let before = before.to_string();
+                        self.claude(&["add-json", "--scope", "user", NAME, &before])
+                            .context("이전 등록도 되돌리지 못했습니다")?;
+                    }
+                    return Err(error);
+                }
             }
             Client::ClaudeDesktop => self.edit_json(|servers| {
                 servers.insert(NAME.into(), entry(exe));
@@ -230,12 +247,12 @@ impl Places {
         while let Some((start, end)) = section(&text) {
             text.replace_range(start..end, "");
         }
+        if written_by_hand(&text) {
+            bail!(
+                "config.toml에 이 앱이나 mcp_servers가 다른 모양으로 적혀 있어 직접 고쳐야 합니다."
+            );
+        }
         if let Some(exe) = exe {
-            let key =
-                |line: &str| line.split('=').next().unwrap_or_default().trim() == "mcp_servers";
-            if text.lines().any(key) {
-                bail!("config.toml의 mcp_servers가 한 줄로 적혀 있어 직접 더해야 합니다.");
-            }
             let line = if text.contains("\r\n") { "\r\n" } else { "\n" };
             let kept = text.trim_end().len();
             text.truncate(kept);
@@ -291,34 +308,59 @@ fn write(path: &Path, text: &str) -> Result<()> {
     let path = &fs::canonicalize(path).unwrap_or_else(|_| path.into());
     let temp = path.with_extension("ham-tmp");
     fs::write(&temp, text)
-        .and_then(|()| fs::rename(&temp, path))
+        .and_then(|()| retry(|| fs::rename(&temp, path)))
         .with_context(|| format!("설정 파일을 저장하지 못했습니다.\n{}", path.display()))
 }
 
-/// config.toml에서 이 앱의 표와 그 아래 표가 차지하는 자리.
-fn section(text: &str) -> Option<(usize, usize)> {
-    let ours = |line: &str| {
-        let Some(name) = line.trim().strip_prefix('[') else {
+/// 표의 머리줄이면 표의 이름.
+fn table(line: &str) -> Option<String> {
+    let name = line.trim().strip_prefix('[')?;
+    let name = name.trim_start_matches('[').split(']').next()?;
+    Some(name.replace(['"', '\'', ' '], ""))
+}
+
+fn is_ours(name: &str) -> bool {
+    let rest = name.strip_prefix("mcp_servers.");
+    let rest = rest.and_then(|rest| rest.strip_prefix(NAME));
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// 이 앱의 표가 아닌 곳에 이 앱의 설정이 있거나 mcp_servers가 한 줄로 적혀 있다.
+/// 그대로 표를 더하면 같은 이름이 겹쳐 Codex가 설정을 읽지 못한다.
+fn written_by_hand(text: &str) -> bool {
+    let mut inside = String::new();
+    text.lines().any(|line| {
+        if let Some(name) = table(line) {
+            inside = name + ".";
+            return false;
+        }
+        let Some((key, _)) = line.split_once('=') else {
             return false;
         };
-        let name = name.split(']').next().unwrap_or_default();
-        let name = name.replace(['"', '\'', ' '], "");
-        let full = format!("mcp_servers.{NAME}");
-        name == full || name.starts_with(&(full + "."))
-    };
-    let mut start = None;
+        let name = format!("{inside}{}", key.replace(['"', '\'', ' ', '\t'], ""));
+        !is_ours(inside.trim_end_matches('.')) && (name == "mcp_servers" || is_ours(&name))
+    })
+}
+
+/// config.toml에서 이 앱의 표와 그 아래 표가 차지하는 자리.
+/// 마지막 설정 뒤의 주석은 다음 표의 것일 수 있어 넣지 않는다.
+fn section(text: &str) -> Option<(usize, usize)> {
+    let mut found: Option<(usize, usize)> = None;
     let mut place = 0;
     for line in text.split_inclusive('\n') {
-        match start {
-            None if ours(line) => start = Some(place),
-            Some(start) if line.trim_start().starts_with('[') && !ours(line) => {
-                return Some((start, place));
-            }
+        let end = place + line.len();
+        let bare = line.trim();
+        match (&mut found, table(line)) {
+            (None, Some(name)) if is_ours(&name) => found = Some((place, end)),
+            (Some(_), Some(name)) if !is_ours(&name) => break,
+            // 바로 뒤의 빈 줄은 이 표와 함께 지운다.
+            (Some((_, last)), _) if bare.is_empty() && *last == place => *last = end,
+            (Some((_, last)), _) if !bare.is_empty() && !bare.starts_with('#') => *last = end,
             _ => {}
         }
-        place += line.len();
+        place = end;
     }
-    start.map(|start| (start, text.len()))
+    found
 }
 
 /// 이 앱의 표에서 실행할 파일을 읽는다. 이 앱이 적은 형식이 아니면 `None`.
@@ -435,8 +477,46 @@ mod tests {
         places.remove(client).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "[tail]\nb = 1\n");
 
-        fs::write(&file, "mcp_servers = { a = { command = 'x' } }\n").unwrap();
-        assert!(places.add(client, exe).is_err());
+        for hand in [
+            "mcp_servers = { a = { command = 'x' } }\n".into(),
+            format!("mcp_servers.{NAME} = {{ command = 'x' }}\n"),
+            format!("[mcp_servers]\n\"{NAME}\".command = 'x'\n"),
+        ] {
+            fs::write(&file, &hand).unwrap();
+            assert!(places.add(client, exe).is_err());
+            assert!(places.remove(client).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), hand);
+        }
+
+        // 표 뒤에 적은 주석은 남긴다.
+        let tail = "# 아래는 내가 쓰는 것\n[tail]\nb = 1\n";
+        let text = format!(
+            "a = 1\n\n[mcp_servers.{NAME}]\n# 설명\ncommand = 'x'\nargs = [\n  '--mcp',\n]\n\n{tail}"
+        );
+        fs::write(&file, text).unwrap();
+        places.remove(client).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!("a = 1\n\n{tail}")
+        );
+    }
+
+    #[test]
+    fn 클로드_코드에_바꿔_넣지_못하면_이전_등록을_되돌린다() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        let bin = dir.path().join(r".local\bin");
+        fs::create_dir_all(&bin).unwrap();
+        // 등록만 거절하고 받은 명령을 적어 두는 가짜 Claude Code.
+        let script =
+            "@echo %2>>\"%~dp0log.txt\"\r\n@if \"%2\"==\"add\" exit /b 1\r\n@exit /b 0\r\n";
+        fs::write(bin.join("claude.cmd"), script).unwrap();
+        let config = json!({"mcpServers": {NAME: {"command": OTHER, "args": ["--mcp"]}}});
+        fs::write(dir.path().join(".claude.json"), config.to_string()).unwrap();
+        assert!(places.add(Client::ClaudeCode, Path::new(EXE)).is_err());
+        let log = fs::read_to_string(bin.join("log.txt")).unwrap();
+        let steps: Vec<_> = log.lines().map(str::trim).collect();
+        assert_eq!(steps, ["remove", "add", "add-json"]);
     }
 
     #[test]

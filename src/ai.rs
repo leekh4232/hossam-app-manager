@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::{
     catalog::Kind,
     edit::Draft,
+    install::retry,
     model::{Ai, Config, Permit},
     paths,
     store::Store,
@@ -255,9 +256,16 @@ fn read<T: DeserializeOwned>(arguments: &Value) -> Result<T> {
 fn hidden(ch: char) -> bool {
     ch.is_control()
         || matches!(ch,
-            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180e}' | '\u{2800}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffc}' | '\u{e0000}'..='\u{e007f}')
+            | '\u{fff9}'..='\u{fffc}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// 빈칸처럼 보이는 글자가 다섯 개 넘게 이어지는가.
+fn long_blank(text: &str) -> bool {
+    text.split(|ch: char| !ch.is_whitespace())
+        .any(|blank| blank.chars().count() >= 5)
 }
 
 impl Fields {
@@ -277,7 +285,7 @@ impl Fields {
                 bail!("{name}에 보이지 않는 글자가 있습니다.");
             }
             // 긴 빈칸은 뒤의 내용을 승인 창에서 놓치게 한다.
-            if text.contains("     ") {
+            if long_blank(text) {
                 bail!("{name}에 빈칸이 너무 길게 이어집니다.");
             }
         }
@@ -507,7 +515,7 @@ pub fn add_log(store: &Store, record: Record) -> Result<Vec<Record>> {
         fs::create_dir_all(&dir)?;
         let temp = dir.join(format!("{LOG}.tmp"));
         fs::write(&temp, text)?;
-        fs::rename(&temp, dir.join(LOG))
+        retry(|| fs::rename(&temp, dir.join(LOG)))
     };
     save().context("AI 요청을 기록하지 못했습니다")?;
     Ok(list)
@@ -550,8 +558,18 @@ mod tests {
             value[key] = text.into();
             parse("add_item", value)
         };
+        assert!(add("name", "내 앱 👨‍💻".replace('\u{200d}', "")).is_ok());
         assert!(add("args", "--out \"D:\\사진\"".into()).is_ok());
-        for bad in ["a\nb", "a\u{202e}exe.txt", "a\u{200b}", "a\0", "a      b"] {
+        for bad in [
+            "a\nb",
+            "a\u{202e}exe.txt",
+            "a\u{200b}",
+            "a\0",
+            "a      b",
+            "a\u{2800}",
+            "a\u{1160}",
+            "a\u{3000}\u{2003} \u{a0}\u{3000}b",
+        ] {
             assert!(add("name", bad.into()).is_err(), "{bad:?}");
             assert!(add("args", bad.into()).is_err(), "{bad:?}");
         }

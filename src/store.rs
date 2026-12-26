@@ -11,6 +11,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     feedback::Draft,
+    install::retry,
     model::{Config, FORMAT_VERSION, State},
 };
 
@@ -49,10 +50,39 @@ impl Store {
         self.write("apps.json", config)
     }
 
-    pub fn load_state(&self) -> Result<State> {
-        let state: State = self.read("state.json")?.unwrap_or_default();
-        check_version("state.json", state.version)?;
-        Ok(state)
+    /// 읽을 수 없는 내용이면 옆으로 치우고 직전 내용이나 빈 기록으로 시작한다. 그때는 알릴 글도 준다.
+    /// 실행 횟수 같은 기록 때문에 앱이 열리지 않으면 안 된다.
+    pub fn load_state(&self) -> Result<(State, Option<String>)> {
+        const NAME: &str = "state.json";
+        let backups = self.data_dir().join(BACKUP_DIR);
+        let path = self.data_dir().join(NAME);
+        // 파일을 잡고 있는 동안의 오류는 내용이 깨진 것이 아니다.
+        match retry(|| fs::read(&path)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(error)
+                    .with_context(|| format!("{}을(를) 읽지 못했습니다", path.display()));
+            }
+            _ => {}
+        }
+        let read = |name: &str| -> Result<State> {
+            let state: State = self.read(name)?.unwrap_or_default();
+            check_version(NAME, state.version)?;
+            Ok(state)
+        };
+        let error = match read(NAME) {
+            Ok(state) => return Ok((state, None)),
+            Err(error) => error,
+        };
+        let state = read(&format!("{BACKUP_DIR}/{NAME}")).unwrap_or_default();
+        let mut text = format!(
+            "실행 기록을 읽지 못해 이전 기록으로 시작합니다. 앱 목록과 설정은 그대로입니다.\n\n{error:#}"
+        );
+        // 옮기지 못해도(읽기 전용 폴더 등) 앱은 연다.
+        let broken = backups.join("state.broken.json");
+        if fs::create_dir_all(&backups).is_ok() && retry(|| fs::rename(&path, &broken)).is_ok() {
+            text += &format!("\n\n읽지 못한 파일을 옮겨 둔 곳:\n{}", broken.display());
+        }
+        Ok((state, Some(text)))
     }
 
     pub fn save_state(&self, state: &State) -> Result<()> {
@@ -75,7 +105,7 @@ impl Store {
 
     fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         let path = self.data_dir().join(name);
-        let text = match fs::read_to_string(&path) {
+        let text = match retry(|| fs::read_to_string(&path)) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -108,9 +138,9 @@ impl Store {
             file.sync_all()?;
             drop(file);
             if backup && path.exists() {
-                fs::copy(&path, backups.join(name))?;
+                retry(|| fs::copy(&path, backups.join(name)))?;
             }
-            fs::rename(&temp, &path)?;
+            retry(|| fs::rename(&temp, &path))?;
             Ok(())
         };
         save().with_context(|| format!("{}을(를) 저장하지 못했습니다", path.display()))
@@ -158,5 +188,50 @@ mod tests {
         assert!(store.load_config().unwrap().is_some());
         fs::write(&path, "{\"version\":2}").unwrap();
         assert!(store.load_config().is_err());
+    }
+
+    #[test]
+    fn 깨진_실행_기록은_치우고_직전_내용으로_시작한다() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        assert_eq!(store.load_state().unwrap(), (State::default(), None));
+        let mut state = State::default();
+        state.record("a", "2026-12-26T09:00:00".into());
+        store.save_state(&state).unwrap();
+        store.save_state(&state).unwrap();
+
+        let path = store.data_dir().join("state.json");
+        for broken in ["{\"version\":1", "{\"version\":99}", ""] {
+            fs::write(&path, broken).unwrap();
+            let (found, text) = store.load_state().unwrap();
+            assert_eq!(found, state, "{broken}");
+            assert!(text.is_some() && !path.exists());
+            let kept = store.data_dir().join("backup/state.broken.json");
+            assert_eq!(fs::read_to_string(kept).unwrap(), broken);
+        }
+        // 직전 내용까지 깨졌으면 빈 기록으로 시작한다.
+        fs::write(&path, [0xff, 0xfe, 0]).unwrap();
+        fs::write(store.data_dir().join("backup/state.json"), "x").unwrap();
+        assert_eq!(store.load_state().unwrap().0, State::default());
+    }
+
+    #[test]
+    fn 다른_프로그램이_잠깐_잡고_있어도_저장한다() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.save_state(&State::default()).unwrap();
+        let path = store.data_dir().join("state.json");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
+        let free = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(held);
+        });
+        store.save_state(&State::default()).unwrap();
+        free.join().unwrap();
     }
 }

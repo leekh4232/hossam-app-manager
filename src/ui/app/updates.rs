@@ -80,8 +80,10 @@ pub fn show() {
     with(|app| {
         app.panel.open(Page::Updates);
         app.panel.updates.refresh(&app.shared);
-        // 이번에 켠 뒤로 확인한 적이 없으면 바로 확인한다.
-        if app.panel.updates.checks.is_empty() {
+        // 이번에 켠 뒤로 확인한 적이 없으면 바로 확인한다. 확인하면 실패한 이유를 지우므로
+        // 보여 줄 이유가 있으면 하지 않는다.
+        let page = &app.panel.updates;
+        if page.checks.is_empty() && page.notes.is_empty() {
             app.check(false);
         }
     });
@@ -252,6 +254,11 @@ fn watching() -> bool {
 
 pub fn installed(id: String, outcome: Outcome) {
     let renamed = with(|app| {
+        // 바꾸는 동안 목록에서 지운 앱의 기록을 다시 만들지 않는다.
+        let apps = model::apps(&app.shared.config.items);
+        if id != selfupdate::ID && !apps.iter().any(|app| app.id == id) {
+            return (None, Ok(()));
+        }
         let mut renamed = None;
         let done = matches!(outcome, Outcome::Done(_));
         let note = match outcome {
@@ -317,7 +324,8 @@ fn busy(app: &App) -> bool {
 /// `ready`는 받아 둔 이 프로그램의 새 버전이다.
 pub fn install_done(ready: Option<String>) {
     // 묻지 않고 받은 버전은 방해되지 않을 때만 바꾼다. 아니면 다음에 켤 때 다시 한다.
-    let later = with(|app| std::mem::take(&mut app.update_self) && busy(app)) == Some(true);
+    let later = with(|app| std::mem::take(&mut app.update_self) && busy(app)) == Some(true)
+        || ready.is_some() && !manage::leave_form();
     if let Some(version) = ready.filter(|_| !later) {
         // SAFETY: 조회만 한다.
         let show = handles().is_some_and(|(panel, ..)| unsafe { IsWindowVisible(panel) }.as_bool());
@@ -355,17 +363,25 @@ pub fn install_done(ready: Option<String>) {
 
 /// 폴더를 저장소 표로 열기로 했으면 열고 `true`를 돌려준다.
 pub fn open_repos(id: &str) -> bool {
+    let table = opens_table(id);
+    if table {
+        show_repos(id);
+    }
+    table
+}
+
+pub fn opens_table(id: &str) -> bool {
     let chosen = with(|app| {
         let mut folders = app.shared.config.folders.iter();
         folders.any(|folder| folder.id == id && folder.open_with == OpenWith::Repos)
     });
-    if chosen == Some(true) {
-        show_repos(id);
-    }
     chosen == Some(true)
 }
 
 pub fn show_repos(id: &str) {
+    if !manage::leave_form() {
+        return;
+    }
     let found = with(|app| {
         let mut list = app.shared.list.iter();
         let entry = list.find(|entry| entry.id == id && entry.kind == Kind::Folder)?;

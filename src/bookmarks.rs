@@ -48,13 +48,16 @@ fn sources_in(local: &Path) -> Vec<Source> {
             .collect();
         profiles.sort();
         for path in profiles {
-            // 즐겨찾기가 없는 폴더다. 한 프로필의 파일이 깨졌어도 나머지는 보여 준다.
-            let Ok(json) = read_json(&path.join("Bookmarks")) else {
-                continue;
-            };
             let mut folders = Vec::new();
-            for root in ["bookmark_bar", "other", "synced"] {
-                walk(&json["roots"][root], "", &mut folders);
+            // Chrome은 계정에 저장한 즐겨찾기를 다른 파일에 둔다.
+            for (file, place) in [("Bookmarks", ""), ("AccountBookmarks", "계정")] {
+                // 즐겨찾기가 없는 폴더다. 파일 하나가 깨졌어도 나머지는 보여 준다.
+                let Ok(json) = read_json(&path.join(file)) else {
+                    continue;
+                };
+                for root in ["bookmark_bar", "other", "synced"] {
+                    walk(&json["roots"][root], place, &mut folders);
+                }
             }
             if folders.is_empty() {
                 continue;
@@ -123,6 +126,9 @@ mod tests {
             fs::create_dir_all(data.join(profile)).unwrap();
             fs::write(data.join(profile).join("Bookmarks"), text).unwrap();
         }
+        let account = r#"{"roots":{"bookmark_bar":{"name":"즐겨찾기 모음","type":"folder","children":[
+            {"type":"url","name":"D","url":"https://d.com"}]}}}"#;
+        fs::write(data.join("Default").join("AccountBookmarks"), account).unwrap();
         let state = r#"{"profile":{"info_cache":{"Default":{"name":"개인"}}}}"#;
         fs::write(data.join("Local State"), state).unwrap();
 
@@ -134,6 +140,13 @@ mod tests {
             .iter()
             .map(|x| (&*x.parent, &*x.name, x.sites.len()))
             .collect();
-        assert_eq!(folders, [("", "즐겨찾기 모음", 1), ("빈 폴더", "강의", 1)]);
+        assert_eq!(
+            folders,
+            [
+                ("", "즐겨찾기 모음", 1),
+                ("빈 폴더", "강의", 1),
+                ("계정", "즐겨찾기 모음", 1)
+            ]
+        );
     }
 }

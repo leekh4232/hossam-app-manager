@@ -3,6 +3,7 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicIsize, Ordering},
 };
 
 use windows::{
@@ -20,8 +21,9 @@ use windows::{
                 SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::{
-                IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
-                MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
+                IDYES, IsIconic, IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION,
+                MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO,
+                MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
             },
         },
     },
@@ -32,11 +34,43 @@ use hossam_app_manager::backup;
 
 const TITLE: &str = "Hossam App Manager";
 
+/// 주 창. 알림 창이 떠 있는 동안 누르지 못하게 한다. 없으면 0.
+static OWNER: AtomicIsize = AtomicIsize::new(0);
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_owner(window: Option<HWND>) {
+    OWNER.store(window.map_or(0, |x| x.0 as isize), Ordering::Relaxed);
+}
+
+/// 알림 창이나 파일을 고르는 창이 떠 있다.
+pub fn is_open() -> bool {
+    OPEN.load(Ordering::Relaxed)
+}
+
+/// 살아 있는 동안 창이 떠 있다고 표시한다. 안에서 또 띄우면 바깥 것이 닫힐 때 푼다.
+struct Opened(bool);
+
+impl Opened {
+    fn new() -> Self {
+        Self(OPEN.swap(true, Ordering::Relaxed))
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        OPEN.store(self.0, Ordering::Relaxed);
+    }
+}
+
 fn show(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let _opened = Opened::new();
+    let owner = HWND(OWNER.load(Ordering::Relaxed) as *mut _);
     // SAFETY: 두 문자열 모두 창이 닫힐 때까지 살아 있다.
     unsafe {
+        // 숨기거나 최소화한 창에 붙이면 알림 창도 보이지 않는다.
+        let seen = IsWindowVisible(owner).as_bool() && !IsIconic(owner).as_bool();
         MessageBoxW(
-            None,
+            seen.then_some(owner),
             &HSTRING::from(text),
             &HSTRING::from(TITLE),
             style | MB_SETFOREGROUND,
@@ -99,6 +133,7 @@ pub fn save_file(owner: HWND, current: &Path, zip: bool) -> Option<PathBuf> {
             let dir: IShellItem = dir;
             dialog.SetFolder(&dir).ok()?;
         }
+        let _opened = Opened::new();
         // 취소도 오류로 돌아온다.
         dialog.Show(Some(owner)).ok()?;
         path_of(&dialog.GetResult().ok()?)
@@ -121,6 +156,7 @@ pub fn pick(owner: HWND, folder: bool, start: &Path) -> Option<PathBuf> {
             let start: IShellItem = start;
             dialog.SetFolder(&start).ok()?;
         }
+        let _opened = Opened::new();
         dialog.Show(Some(owner)).ok()?;
         path_of(&dialog.GetResult().ok()?)
     }

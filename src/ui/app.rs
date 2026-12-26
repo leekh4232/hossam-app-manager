@@ -129,6 +129,10 @@ const MK_LBUTTON: usize = 1;
 /// 도움말로 여는 사용법 페이지.
 const HELP_PAGE: &str = "https://hossam.kr/apps/hossam-app-manager/manual.html";
 
+/// 1번은 업데이트 확인, 2번은 끌기가 쓴다.
+const RETRY_TRAY: usize = 3;
+const REBIND: usize = 4;
+
 /// 다른 스레드가 보낸 `Event`가 있다.
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
@@ -409,7 +413,7 @@ pub enum Start {
 /// 이 프로그램을 바꿀 새 버전을 받아 두고 끝났으면 그 버전을 돌려준다.
 pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<Option<Next>> {
     let config = store.load_config()?.unwrap_or_default();
-    let mut state = store.load_state()?;
+    let (mut state, reset) = store.load_state()?;
     // 자체 업데이트를 마쳤으면 찾아 둔 새 버전이 지금 이 버전이다.
     let own = state.found.get(selfupdate::ID);
     if own.is_some_and(|release| !exe::newer(&release.version, env!("CARGO_PKG_VERSION"))) {
@@ -567,6 +571,7 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
         app.load_icons(&app.shared.list, vec![(EXE_ICON.into(), exe)]);
         APP.with(|slot| *slot.borrow_mut() = Some(app));
 
+        dialog::set_owner(Some(panel));
         apply_theme();
         place_panel(panel);
         update_edit_font();
@@ -574,7 +579,12 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
         access::name_edits();
         add_tray_icon();
         manage::bind_hotkeys();
-        manage::report_blocked();
+        if updated {
+            // 이전 버전이 끝날 때까지 단축키를 쥐고 있을 수 있다.
+            SetTimer(Some(panel), REBIND, 3_000, None);
+        } else {
+            manage::report_blocked();
+        }
         if show {
             show_panel();
         }
@@ -589,9 +599,17 @@ pub fn run(store: Store, exe: PathBuf, start: Start, auto_run: bool) -> Result<O
             let text = "문제가 있으면 소개 페이지에서 이전 버전을 받을 수 있습니다.";
             balloon(true, title, text, Action::ShowPanel);
         }
+        if let Some(text) = reset {
+            dialog::warning(false, &text);
+        }
         let result = message_loop(panel, menu, &edits);
         tray(NIM_DELETE, |_| {});
+        dialog::set_owner(None);
         let app = APP.with(|slot| slot.borrow_mut().take());
+        // 이 프로그램을 바꾸는 동안 멈춘 창이 남거나 단축키를 쥐고 있지 않게 한다.
+        for window in [ask, menu, panel] {
+            let _ = DestroyWindow(window);
+        }
         result.map(|()| {
             app.and_then(|mut app| {
                 app.panel.feedback.stop(&app.store);
@@ -746,11 +764,35 @@ fn perform(action: Action) {
     let Some((panel, menu, edit)) = handles() else {
         return;
     };
+    // 알림 창에 답하기 전에는 다른 일을 하지 않는다. AI의 요청은 따로 뜬 창이라 답할 수 있다.
+    let asked = matches!(
+        action,
+        Action::Answer(_) | Action::DismissAsk | Action::Remember
+    );
+    if dialog::is_open() && !asked {
+        return;
+    }
     if !matches!(action, Action::Submenu(_)) {
         hide_menu();
     }
     manage::end_capture();
     let page = with(|app| app.panel.page).unwrap_or(Page::Main);
+    let leaves = matches!(
+        action,
+        Action::ShowBackup
+            | Action::Back
+            | Action::Add(_)
+            | Action::ShowImport
+            | Action::ShowSettings
+            | Action::ShowUpdates
+            | Action::ShowAi
+            | Action::ShowAiLog
+            | Action::ShowFeedback
+            | Action::Quit
+    );
+    if leaves && !manage::leave_form() {
+        return;
+    }
     match action {
         Action::Open { id, .. } => open(&id, false),
         Action::RunAsAdmin(id) => open(&id, true),
@@ -845,7 +887,11 @@ fn perform(action: Action) {
             with(|app| app.panel.backup.ssh ^= true);
         }
         Action::StartBackup => {
-            with(|app| app.panel.backup.start(app.notifier.clone()));
+            if with(|app| app.panel.updates.installing()) == Some(true) {
+                dialog::info(false, "업데이트가 끝난 뒤에 백업해 주세요.");
+            } else {
+                with(|app| app.panel.backup.start(app.notifier.clone()));
+            }
         }
         Action::StopBackup => {
             with(|app| app.panel.backup.stop());
@@ -975,7 +1021,8 @@ fn open(id: &str, admin: bool) {
     if !updates::open_repos(id) && report(launch::open(&base, &config, id, admin)) != Some(true) {
         return;
     }
-    record_open(id).and_then(report);
+    // 실행 횟수는 잃어도 되는 정보라 실패를 알리지 않는다.
+    record_open(id);
 }
 
 /// 실행 횟수를 늘린다.
@@ -1032,13 +1079,18 @@ fn quit() {
         return;
     }
     save_window();
+    stop_work();
+    // SAFETY: 메시지 루프를 끝낸다.
+    unsafe { PostQuitMessage(0) };
+}
+
+/// 파일을 바꾸던 일을 멈추고, 도중에 끊기지 않게 마칠 때까지 기다린다.
+fn stop_work() {
     with(|app| {
         app.panel.repos.stop_and_wait();
         app.panel.backup.stop_and_wait();
         app.panel.updates.stop_and_wait();
     });
-    // SAFETY: 메시지 루프를 끝낸다.
-    unsafe { PostQuitMessage(0) };
 }
 
 // ── 주 창 ──────────────────────────────────────────────
@@ -1049,6 +1101,10 @@ fn show_panel() {
     };
     // SAFETY: 이 스레드의 창이다.
     unsafe {
+        // 숨어 있는 동안 모니터가 바뀌었을 수 있다.
+        if !IsWindowVisible(panel).as_bool() {
+            place_panel(panel);
+        }
         let minimized = IsIconic(panel).as_bool();
         let _ = ShowWindow(panel, if minimized { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(panel);
@@ -1105,9 +1161,13 @@ fn save_window() {
 /// 저장된 자리에 놓는다. 모니터가 바뀌어 보이지 않을 자리면 작업 표시줄 근처에 놓는다.
 fn place_panel(panel: HWND) {
     let saved = with(|app| app.shared.state.window).flatten();
-    let factor = scale(panel);
     // SAFETY: 이 스레드의 창이고 출력 변수는 호출이 끝날 때까지 살아 있다.
     unsafe {
+        // 배율이 다른 모니터로 옮기면 Windows가 크기를 바꾼다. 먼저 옮긴 뒤에 크기를 정한다.
+        let [x, y, ..] = saved.unwrap_or_default();
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(panel, None, x, y, 0, 0, flags);
+        let factor = scale(panel);
         let saved = saved
             .map(|[x, y, width, height]| RECT {
                 left: x,
@@ -1115,7 +1175,15 @@ fn place_panel(panel: HWND) {
                 right: x.saturating_add(width),
                 bottom: y.saturating_add(height),
             })
-            .filter(|area| !MonitorFromRect(area, MONITOR_DEFAULTTONULL).is_invalid());
+            .filter(|area| !MonitorFromRect(area, MONITOR_DEFAULTTONULL).is_invalid())
+            .map(|area| {
+                // 제목 줄이 있는 모니터를 본다. 나머지는 다른 모니터에 걸쳐 있어도 된다.
+                let work = work_area(POINT {
+                    x: (area.left + area.right) / 2,
+                    y: area.top,
+                });
+                fit(area, work, factor)
+            });
         let area = saved.unwrap_or_else(|| {
             let work = work_area(POINT { x: 0, y: 0 });
             let mut frame = RECT {
@@ -1135,11 +1203,13 @@ fn place_panel(panel: HWND) {
             let width = frame.right - frame.left;
             // 제목 줄까지 직접 그리므로 위쪽 테두리는 더하지 않는다.
             let height = frame.bottom.min(work.bottom - work.top - gap * 2);
+            let height = height.max(min_height(work, factor));
+            let top = (work.bottom - gap - height).max(work.top);
             RECT {
                 left: work.right - gap - width,
-                top: work.bottom - gap - height,
+                top,
                 right: work.right - gap,
-                bottom: work.bottom - gap,
+                bottom: top + height,
             }
         });
         let _ = SetWindowPos(
@@ -1151,6 +1221,36 @@ fn place_panel(panel: HWND) {
             area.bottom - area.top,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+    }
+}
+
+/// 배율이 크면 모니터가 `PANEL_MIN`보다 낮을 수 있다. 그래도 아래쪽 단추까지 보여야 한다.
+fn min_height(work: RECT, factor: f32) -> i32 {
+    ((PANEL_MIN.1 * factor) as i32).min(work.bottom - work.top)
+}
+
+/// 제목 줄을 잡을 수 없거나 모니터보다 큰 자리를 고친다. `work`는 모니터에서 쓸 수 있는 자리다.
+fn fit(area: RECT, work: RECT, factor: f32) -> RECT {
+    let px = |value: f32| (value * factor) as i32;
+    // 보이지 않는 테두리만큼은 밖으로 나가도 된다.
+    let edge = px(8.0);
+    let width = (area.right - area.left).min(work.right - work.left + edge * 2);
+    let height = (area.bottom - area.top).min(work.bottom - work.top + edge);
+    let (mut left, mut top) = (area.left, area.top);
+    let grip = px(120.0);
+    let seen = (left + width).min(work.right) - left.max(work.left);
+    if seen < grip.min(width) {
+        left = left.min(work.right + edge - width).max(work.left - edge);
+    }
+    let shrunk = height < area.bottom - area.top;
+    if shrunk || top < work.top || top + px(TITLE_HEIGHT) > work.bottom {
+        top = top.min(work.bottom + edge - height).max(work.top);
+    }
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
     }
 }
 
@@ -1428,12 +1528,19 @@ fn tray(message: NOTIFY_ICON_MESSAGE, fill: impl FnOnce(&mut NOTIFYICONDATAW)) -
     unsafe { Shell_NotifyIconW(message, &data) }.as_bool()
 }
 
+/// 로그인한 직후처럼 탐색기가 바쁘면 실패한다. 넣을 때까지 다시 해 본다.
 fn add_tray_icon() {
-    tray(NIM_ADD, |data| {
+    let fill = |data: &mut NOTIFYICONDATAW| {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         fill_text(&mut data.szTip, "Hossam App Manager");
-    });
-    tray(NIM_SETVERSION, |_| {});
+    };
+    // 늦게 처리되어 이미 들어가 있으면 더하기는 실패하고 바꾸기는 된다.
+    if tray(NIM_ADD, fill) || tray(NIM_MODIFY, fill) {
+        tray(NIM_SETVERSION, |_| {});
+    } else if let Some((panel, ..)) = handles() {
+        // SAFETY: 이 스레드의 창이다.
+        unsafe { SetTimer(Some(panel), RETRY_TRAY, 3_000, None) };
+    }
 }
 
 fn fill_text(target: &mut [u16], text: &str) {
@@ -1445,6 +1552,9 @@ fn fill_text(target: &mut [u16], text: &str) {
 }
 
 fn tray_event(event: u32, at: POINT) {
+    if dialog::is_open() {
+        return;
+    }
     match event {
         WM_LBUTTONDBLCLK => {
             hide_menu();
@@ -1759,10 +1869,16 @@ extern "system" fn window_proc(
             }
             WM_GETMINMAXINFO if is_panel => {
                 let factor = scale(window);
+                let mut area = RECT::default();
+                let _ = GetWindowRect(window, &mut area);
+                let work = work_area(POINT {
+                    x: (area.left + area.right) / 2,
+                    y: area.top,
+                });
                 let info = &mut *(lparam.0 as *mut MINMAXINFO);
                 info.ptMinTrackSize = POINT {
                     x: (PANEL_MIN.0 * factor) as i32,
-                    y: (PANEL_MIN.1 * factor) as i32,
+                    y: min_height(work, factor),
                 };
                 LRESULT(0)
             }
@@ -1982,10 +2098,18 @@ extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_TIMER if is_panel => {
-                if wparam.0 == drag::TIMER {
-                    drag::tick(window);
-                } else {
-                    updates::tick();
+                match wparam.0 {
+                    drag::TIMER => drag::tick(window),
+                    id @ (RETRY_TRAY | REBIND) => {
+                        let _ = KillTimer(Some(window), id);
+                        if id == RETRY_TRAY {
+                            add_tray_icon();
+                        } else {
+                            manage::bind_hotkeys();
+                            manage::report_blocked();
+                        }
+                    }
+                    _ => updates::tick(),
                 }
                 LRESULT(0)
             }
@@ -2009,6 +2133,7 @@ extern "system" fn window_proc(
             WM_ENDSESSION if is_panel && wparam.0 != 0 => {
                 save_window();
                 with(|app| app.panel.feedback.stop(&app.store));
+                stop_work();
                 LRESULT(0)
             }
             _ if is_panel && message == taskbar_created() => {
@@ -2062,4 +2187,45 @@ fn title_hit(window: HWND, mut at: POINT) -> LRESULT {
         HTCLIENT
     };
     LRESULT(hit as isize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 창을_잡을_수_있는_자리에_놓는다() {
+        let area = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let work = area(0, 0, 1920, 1032);
+        let same = |x: RECT| assert_eq!(fit(x, work, 1.0), x);
+        same(area(1488, 320, 1908, 1020));
+        // 테두리만 나갔거나 옆 모니터에 걸친 창은 그대로 둔다.
+        same(area(-7, 0, 413, 1039));
+        same(area(-250, 100, 170, 800));
+        same(area(1700, 900, 2120, 1600));
+
+        assert_eq!(
+            fit(area(1900, 100, 2320, 800), work, 1.0),
+            area(1508, 100, 1928, 800)
+        );
+        assert_eq!(
+            fit(area(100, 1020, 520, 1720), work, 1.0),
+            area(100, 340, 520, 1040)
+        );
+        assert_eq!(
+            fit(area(100, -30, 520, 670), work, 1.0),
+            area(100, 0, 520, 700)
+        );
+        // 배율 200%로 바뀌어 모니터보다 커진 창.
+        let work = area(0, 0, 1920, 984);
+        assert_eq!(
+            fit(area(1000, 100, 1840, 1500), work, 2.0),
+            area(1000, 0, 1840, 1000)
+        );
+    }
 }

@@ -227,13 +227,18 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
         }
         Action::Source(index) => {
             let page = &app.panel.import;
-            let source = &page.sources[*index];
+            // 목록이 그사이 바뀌었을 수 있다.
+            let Some(source) = page.sources.get(*index) else {
+                return button("");
+            };
             let text = format!("{}, {}", source.browser, source.profile);
             chosen(text, page.source == *index)
         }
         Action::Pick(index) => {
             let page = &app.panel.import;
-            let folder = &page.sources[page.source].folders[*index];
+            let Some(folder) = page.folders().get(*index) else {
+                return button("");
+            };
             let text = format!("{}, 사이트 {}개", folder.name, folder.sites.len());
             (text, Role::Check(page.is_picked(*index)))
         }

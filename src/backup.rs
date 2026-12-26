@@ -22,7 +22,12 @@ use windows::Win32::{
 };
 use zip::{DateTime, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-use crate::store::{BACKUP_DIR, DATA_DIR};
+use crate::{
+    exe::same_path,
+    install::retry,
+    paths,
+    store::{BACKUP_DIR, DATA_DIR},
+};
 
 /// ZIP 주석의 시작. 뒤에 원래 폴더 이름이 붙는다. 이 표시로 백업 exe인지 구분한다.
 const MARK: &str = "HossamAppManager backup:";
@@ -52,6 +57,16 @@ impl Options {
             exclude: default_exclude(),
             empty: vec![VSCODE_DATA_DIR.into()],
         }
+    }
+
+    /// 뺄 파일이나 폴더. `source` 기준의 상대 경로와 절대 경로를 모두 받는다.
+    pub fn exclude(&mut self, path: &str) -> Result<()> {
+        let full = paths::normalize(&self.source.join(path));
+        let rest = paths::strip_prefix_ignore_case(&full, &paths::normalize(&self.source));
+        let rest = rest.filter(|rest| !rest.as_os_str().is_empty());
+        let rest = rest.with_context(|| format!("백업할 폴더 안의 경로가 아닙니다: {path}"))?;
+        self.exclude.push(rest.display().to_string());
+        Ok(())
     }
 
     pub fn include_ssh(&mut self) {
@@ -139,7 +154,7 @@ pub fn create(options: &Options, progress: OnProgress) -> Result<Report> {
     // 다 만든 뒤에 이름을 바꾼다. 실패하거나 취소해도 이전 백업은 그대로다.
     let result = write_backup(options, &partial, progress).and_then(|mut report| {
         report.output_size = fs::metadata(&partial)?.len();
-        fs::rename(&partial, &options.output)
+        retry(|| fs::rename(&partial, &options.output))
             .with_context(|| format!("{}을(를) 만들지 못했습니다", options.output.display()))?;
         Ok(report)
     });
@@ -286,7 +301,8 @@ impl Walker<'_> {
                 continue;
             };
             let name = format!("{prefix}{file_name}");
-            if self.skip.contains(&path.as_path()) || matches_any(&self.options.exclude, &name) {
+            let skip = self.skip.iter().any(|skip| same_path(skip, &path));
+            if skip || matches_any(&self.options.exclude, &name) {
                 continue;
             }
             let (kind, metadata) = match child
@@ -644,6 +660,27 @@ mod tests {
         assert!(create(&options, &mut |_| false).is_err());
         assert_eq!(fs::read_to_string(&options.output).unwrap(), "이전 백업");
         assert_eq!(fs::read_dir(root.path().join("out")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn 뺄_것을_어떻게_적어도_알아듣는다() {
+        let root = tempfile::tempdir().unwrap();
+        let source = sample(root.path());
+        put(&source, "이전 백업.EXE", "이전 백업");
+        let mut options = options(root.path(), &source);
+        // 결과 파일의 대소문자를 다르게 골라도 이전 백업을 넣지 않는다.
+        options.output = source.join("이전 백업.exe");
+        let printer = source.join("모두의 프린터").display().to_string();
+        options.exclude(&printer.to_uppercase()).unwrap();
+        options.exclude(r".\VSCode\").unwrap();
+        for outside in [r"..\밖", ".", r"Z:\다른 곳"] {
+            assert!(options.exclude(outside).is_err(), "{outside}");
+        }
+        let report = create(&options, &mut |_| true).unwrap();
+        let target = root.path().join("복원");
+        extract(&options.output, &target, &mut |_| true).unwrap();
+        assert_eq!(report.files, 1);
+        assert!(target.join("HossamAppManager.exe").exists());
     }
 
     #[test]
