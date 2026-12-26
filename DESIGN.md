@@ -389,7 +389,7 @@ exe 옆에 `HossamAppManager.data` 폴더를 두고 파일을 나눕니다.
     { "id": "workspace", "name": "workspace", "path": "%USERPROFILE%\\workspace", "openWith": "repos" }
   ],
   "sites": [
-    { "id": "ham", "name": "소개 페이지", "url": "https://ham.hossam.kr", "group": "내 사이트", "browser": "edge" }
+    { "id": "ham", "name": "소개 페이지", "url": "https://hossam.kr/apps/hossam-app-manager/", "group": "내 사이트", "browser": "edge" }
   ],
   "frequent": { "pinned": ["notepad4"] }
 }
@@ -481,8 +481,8 @@ exe 옆에 `HossamAppManager.data` 폴더를 두고 파일을 나눕니다.
 | 항목 | 내용 |
 |---|---|
 | 저장소 | `leekh4232/hossam-app-manager`, 공개 |
-| 소개 페이지 | `main` 브랜치의 `docs` 폴더, GitHub Pages |
-| 주소 | `https://ham.hossam.kr` |
+| 소개 페이지 | `leekh4232/hossam-main` 저장소의 `apps/hossam-app-manager` 폴더, GitHub Pages |
+| 주소 | `https://hossam.kr/apps/hossam-app-manager/` |
 | 소개 페이지 내용 | 화면 사진, 주요 기능, 내려받기, MCP 연결 방법, 첫 실행 경고 안내 |
 
 ### 자동 빌드: GitHub Actions
@@ -498,7 +498,7 @@ exe 옆에 `HossamAppManager.data` 폴더를 두고 파일을 나눕니다.
 
 ### 공개할 때 주의할 점
 
-- **`docs`에는 소개 페이지 파일만 둡니다.** 이 폴더의 파일은 소개 페이지 주소로도 공개됩니다.
+- **`apps/hossam-app-manager`에는 소개 페이지 파일만 둡니다.** 이 폴더의 파일은 소개 페이지 주소로도 공개됩니다.
 - **소개 페이지는 마지막 단계에서 만듭니다.** 실제 화면 사진과 내려받을 파일이 있어야 하기 때문입니다.
 - 코드 서명이 없으면 처음 실행할 때 "Windows의 PC 보호" 경고가 뜰 수 있습니다.
 

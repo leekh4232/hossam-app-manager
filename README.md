@@ -2,7 +2,7 @@
 
 휴대용 앱을 폴더째 들고 다니며 실행하고 업데이트하는 Windows 전용 앱 실행기입니다.
 
-**[최신 버전 내려받기](https://github.com/leekh4232/hossam-app-manager/releases/latest/download/hossam-app-manager-windows-x64.exe)** · [소개 페이지](https://ham.hossam.kr) · [그림으로 배우는 사용법](https://ham.hossam.kr/manual.html)
+**[최신 버전 내려받기](https://github.com/leekh4232/hossam-app-manager/releases/latest/download/hossam-app-manager-windows-x64.exe)** · [소개 페이지](https://hossam.kr/apps/hossam-app-manager/) · [그림으로 배우는 사용법](https://hossam.kr/apps/hossam-app-manager/manual.html)
 
 ## AI로 쓰기
 
