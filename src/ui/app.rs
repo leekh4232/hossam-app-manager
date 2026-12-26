@@ -2228,6 +2228,7 @@ mod tests {
             area(1000, 0, 1840, 1000)
         );
     }
+
     #[test]
     fn 낮은_모니터에서도_창이_화면_안에_들어간다() {
         let work = |height| RECT {
