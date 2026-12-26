@@ -268,6 +268,7 @@ fn tray_rows(shared: &Shared) -> (Vec<Row>, Vec<Row>) {
         command(glyph::GLOBE, "사이트", Action::Submenu(Some(Kind::Site))),
         Row::Line,
         command(glyph::WINDOW, "창 열기", Action::ShowPanel),
+        command(glyph::HELP, "도움말", Action::ShowHelp),
         command(glyph::POWER, "종료", Action::Quit),
     ];
     (rows, pinned)

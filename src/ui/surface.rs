@@ -23,6 +23,7 @@ pub mod glyph {
     pub const WARNING: &str = "\u{e7ba}";
     pub const GLOBE: &str = "\u{e774}";
     pub const RIGHT: &str = "\u{e76c}";
+    pub const HELP: &str = "\u{e897}";
     pub const POWER: &str = "\u{e7e8}";
     pub const WINDOW: &str = "\u{e737}";
     pub const PACKAGE: &str = "\u{e7b8}";

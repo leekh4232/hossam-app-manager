@@ -126,6 +126,9 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 /// 왼쪽 단추를 누르고 있다(winuser.h).
 const MK_LBUTTON: usize = 1;
 
+/// 도움말로 여는 사용법 페이지.
+const HELP_PAGE: &str = "https://ham.hossam.kr/manual.html";
+
 /// 다른 스레드가 보낸 `Event`가 있다.
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
@@ -221,6 +224,8 @@ pub enum Action {
     CopyAiConfig,
     ShowAiLog,
     ClearAiLog,
+    /// 사용법 페이지를 브라우저로 연다.
+    ShowHelp,
     ShowFeedback,
     /// `true`면 이미 등록됐을 수 있는 글도 다시 보낸다.
     SendFeedback(bool),
@@ -926,6 +931,9 @@ fn perform(action: Action) {
         Action::CopyAiConfig => ai::copy_config(panel),
         Action::ShowAiLog => ai::show_log(),
         Action::ClearAiLog => ai::clear_log(),
+        Action::ShowHelp => {
+            report(launch::open_page(HELP_PAGE));
+        }
         Action::ShowFeedback => feedback::show(),
         Action::SendFeedback(again) => feedback::send(again),
         Action::StopFeedback => {

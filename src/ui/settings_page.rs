@@ -119,26 +119,35 @@ impl SettingsPage {
             widgets::hotkey_field(ui, shared, area, value, slot);
         }
 
-        widgets::label(ui, "AI", top + 144.0, width);
-        let top = top + 170.0;
-        let card = rect(12.0, top, width - 24.0, 64.0);
-        ui.canvas.fill(card, 8.0, theme.card);
-        ui.hot(card, 8.0, Action::ShowAi, false);
-        ui.canvas.border(card, 8.0, 1.0, theme.line);
-        let text = |dy: f32| rect(26.0, top + dy, width - 90.0, 20.0);
-        ui.canvas
-            .text("AI 제어", Font::Body, text(12.0), theme.ink, Align::Left);
-        let detail = if settings.ai.enabled {
+        let ai = if settings.ai.enabled {
             "켜져 있습니다. 허용할 일과 기록을 봅니다"
         } else {
             "꺼져 있습니다. AI 프로그램을 등록하고 켭니다"
         };
-        ui.canvas
-            .text(detail, Font::Note, text(32.0), theme.sub, Align::Left);
-        let icon = rect(width - 46.0, top, 20.0, 64.0);
-        ui.glyph(glyph::RIGHT, Font::IconSmall, icon, theme.sub);
+        let help = "그림으로 배우는 설명서를 브라우저에서 엽니다";
+        let links = [
+            ("AI", "AI 제어", ai, Action::ShowAi),
+            ("도움말", "사용법", help, Action::ShowHelp),
+        ];
+        let mut bottom = top + 128.0;
+        for (label, title, detail, action) in links {
+            widgets::label(ui, label, bottom + 16.0, width);
+            let top = bottom + 42.0;
+            let card = rect(12.0, top, width - 24.0, 64.0);
+            ui.canvas.fill(card, 8.0, theme.card);
+            ui.hot(card, 8.0, action, false);
+            ui.canvas.border(card, 8.0, 1.0, theme.line);
+            let text = |dy: f32| rect(26.0, top + dy, width - 90.0, 20.0);
+            ui.canvas
+                .text(title, Font::Body, text(12.0), theme.ink, Align::Left);
+            ui.canvas
+                .text(detail, Font::Note, text(32.0), theme.sub, Align::Left);
+            let icon = rect(width - 46.0, top, 20.0, 64.0);
+            ui.glyph(glyph::RIGHT, Font::IconSmall, icon, theme.sub);
+            bottom = top + 64.0;
+        }
         ui.clip(None);
-        self.scroll.place(area, top + 78.0 - start);
+        self.scroll.place(area, bottom + 14.0 - start);
         self.scroll.draw(ui, width);
 
         let version = format!("버전 {}", env!("CARGO_PKG_VERSION"));

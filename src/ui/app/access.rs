@@ -351,6 +351,7 @@ fn describe(app: &App, action: &Action) -> (String, Role) {
         Action::CopyAiConfig => button("그 밖의 AI 프로그램, 설정 복사"),
         Action::ShowAiLog => button("AI 요청 기록 보기"),
         Action::ClearAiLog => button("기록 지우기"),
+        Action::ShowHelp => button("도움말"),
         Action::ShowFeedback => button("불편한 점 보내기"),
         Action::SendFeedback(again) => button(if *again { "다시 보내기" } else { "전송" }),
         Action::StopFeedback | Action::KeepFeedback => button("취소"),
