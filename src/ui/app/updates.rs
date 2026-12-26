@@ -52,7 +52,7 @@ pub fn tick() {
     set_timer(EVERY);
     with(|app| {
         let due = app.shared.state.checked.is_none_or(|time| {
-            let now = updates_page::now();
+            let now = update::now();
             // PC의 시계를 되돌려 놓았으면 기록이 미래일 수 있다.
             time > now || now - time > DAY
         });
@@ -136,9 +136,16 @@ pub fn close_and_update(id: &str) {
 
 pub fn open_page(id: &str) {
     let url = with(|app| {
+        if id == selfupdate::ID {
+            return Some(update::page(update::SELF_REPO));
+        }
         let apps = model::apps(&app.shared.config.items);
-        let app = apps.into_iter().find(|app| app.id == id)?;
-        Some(app.website.clone())
+        let item = apps.into_iter().find(|item| item.id == id)?;
+        // 새 버전을 확인하는 앱에는 받지 못할 때만 단추가 있다.
+        Some(match update::target(app.store.base(), item) {
+            Some(target) => update::page(&target.spec.repo),
+            None => item.website.clone(),
+        })
     });
     if let Some(url) = url.flatten() {
         report(launch::open_page(&url));
@@ -192,7 +199,7 @@ pub fn check_done() {
         let checks = &app.panel.updates.checks;
         let reached = checks.values().any(Result::is_ok);
         if reached {
-            app.shared.state.checked = Some(updates_page::now());
+            app.shared.state.checked = Some(update::now());
         }
         let all = app.update_all && quiet;
         if all && reached {

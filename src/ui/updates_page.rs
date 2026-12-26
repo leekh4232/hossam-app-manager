@@ -4,11 +4,11 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use hossam_app_manager::{
@@ -17,7 +17,7 @@ use hossam_app_manager::{
     model::{self, Installed, Release, State},
     paths, selfupdate,
     store::Store,
-    update::{self, Checked, Target},
+    update::{self, Checked, Target, now},
 };
 
 use super::{
@@ -98,12 +98,6 @@ struct Line {
     picked: Option<bool>,
     progress: Option<f32>,
     button: Option<(&'static str, Action)>,
-}
-
-/// 1970년부터의 초.
-pub fn now() -> u64 {
-    let time = SystemTime::now().duration_since(UNIX_EPOCH);
-    time.map_or(0, |time| time.as_secs())
 }
 
 /// "3시간 전"
@@ -224,7 +218,9 @@ impl UpdatesPage {
             quiet,
         };
         self.notes.clear();
+        let store = Store::new(&self.base);
         self.begin(job, move |_| {
+            let known = Mutex::new(store.load_releases());
             let send = |id: &str, result: anyhow::Result<Checked>| {
                 let result = result.map_err(|error| format!("{error:#}"));
                 notifier.send(Event::Checked(id.into(), result));
@@ -236,16 +232,22 @@ impl UpdatesPage {
                         while let Some((target, installed)) =
                             targets.get(next.fetch_add(1, Ordering::Relaxed))
                         {
-                            send(&target.id, update::check(target, installed.as_ref()));
+                            send(
+                                &target.id,
+                                update::check(target, installed.as_ref(), &known),
+                            );
                         }
                     });
                 }
-                let own = update::check_self().map(|found| Checked {
+                let own = update::check_self(&known).map(|found| Checked {
                     current: env!("CARGO_PKG_VERSION").into(),
                     found,
                 });
                 send(selfupdate::ID, own);
             });
+            if let Ok(known) = known.into_inner() {
+                store.save_releases(&known);
+            }
             notifier.send(Event::CheckDone);
         });
     }
@@ -478,6 +480,9 @@ impl UpdatesPage {
             }
         } else {
             line.warn = matches!(check, Some(Err(_)));
+            if matches!(check, Some(Err(error)) if error.contains(update::LIMITED)) {
+                line.button = Some(("페이지 열기", Action::OpenPage(id.into())));
+            }
             line.detail = match check {
                 None => "아직 확인하지 않았습니다".into(),
                 Some(Err(error)) => error.lines().next().unwrap_or_default().into(),

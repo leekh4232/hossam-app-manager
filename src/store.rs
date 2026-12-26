@@ -13,11 +13,13 @@ use crate::{
     feedback::Draft,
     install::retry,
     model::{Config, FORMAT_VERSION, State},
+    update::Listings,
 };
 
 pub const DATA_DIR: &str = "HossamAppManager.data";
 pub const BACKUP_DIR: &str = "backup";
 const FEEDBACK: &str = "feedback-draft.json";
+const RELEASES: &str = "releases.json";
 
 pub struct Store {
     base: PathBuf,
@@ -87,6 +89,15 @@ impl Store {
 
     pub fn save_state(&self, state: &State) -> Result<()> {
         self.write("state.json", state)
+    }
+
+    /// 찾아본 릴리스. 다시 물으면 되는 것이라 읽거나 저장하지 못해도 알리지 않는다.
+    pub fn load_releases(&self) -> Listings {
+        self.read(RELEASES).ok().flatten().unwrap_or_default()
+    }
+
+    pub fn save_releases(&self, releases: &Listings) {
+        let _ = self.replace(RELEASES, releases, false);
     }
 
     /// 「불편한 점 보내기」에서 쓰던 글. 읽지 못하면 빈 글로 시작한다.

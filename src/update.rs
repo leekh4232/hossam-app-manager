@@ -1,13 +1,16 @@
 //! 앱마다 새 버전이 나오는 곳을 알아내고 확인한다. 설치는 `install`이 한다.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use windows::{Win32::System::SystemInformation::GetLocalTime, core::w};
 
 use crate::{
     exe,
@@ -211,12 +214,12 @@ pub fn from_text(text: &str, before: Option<&Update>) -> Result<Option<Update>> 
 }
 
 /// 새 버전이 있는지 본다.
-pub fn check(target: &Target, installed: Option<&Installed>) -> Result<Checked> {
+pub fn check(target: &Target, installed: Option<&Installed>, known: &Known) -> Result<Checked> {
     if !target.exe.is_file() {
         bail!("파일이 없습니다.");
     }
     match target.spec.source {
-        Source::Github => check_github(target, installed),
+        Source::Github => check_github(target, installed, known),
         Source::VsCode => check_vscode(target),
         Source::Sysinternals => check_zoomit(target),
         Source::None => bail!("출처가 없습니다."),
@@ -227,11 +230,10 @@ pub fn check(target: &Target, installed: Option<&Installed>) -> Result<Checked> 
 
 #[derive(Deserialize)]
 struct GithubRelease {
-    tag_name: String,
     assets: Vec<Asset>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Asset {
     name: String,
     size: u64,
@@ -240,61 +242,251 @@ struct Asset {
     digest: Option<String>,
 }
 
-/// 로그인 없이 조회하면 한 시간에 60번까지만 된다.
+/// 저장소마다 마지막으로 본 릴리스.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Listings(BTreeMap<String, Listing>);
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Listing {
+    tag: String,
+    /// 물어본 시각(1970년부터의 초).
+    time: u64,
+    assets: Vec<Asset>,
+}
+
+pub type Known = Mutex<Listings>;
+
+/// 태그가 그대로여도 게시한 사람이 파일을 바꿀 수 있어 이 시간(초)이 지나면 다시 묻는다.
+const FRESH: u64 = 24 * 60 * 60;
+
+/// `Limited`의 글에 든 말. 화면은 이것을 보고 받기 페이지를 여는 단추를 보여 준다.
+pub const LIMITED: &str = "GitHub 조회 횟수를 넘어";
+
+/// 로그인 없이 API로 조회하면 같은 인터넷을 쓰는 PC를 모두 합쳐 한 시간에 60번까지만 된다.
 #[derive(Debug)]
-pub struct Limited;
+struct Limited {
+    tag: String,
+    /// 풀릴 때까지 남은 시간(초).
+    wait: Option<u64>,
+}
 
 impl std::fmt::Display for Limited {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("GitHub 조회 횟수를 넘었습니다. 한 시간 뒤에 다시 확인하세요.")
+        let version = decode(&self.tag);
+        write!(f, "최신 버전은 {version}입니다. {LIMITED} ")?;
+        let Some(wait) = self.wait else {
+            return f.write_str("지금은 받을 수 없습니다. 잠시 뒤에 다시 확인하세요.");
+        };
+        // SAFETY: 인자가 없는 조회 함수다.
+        let now = unsafe { GetLocalTime() };
+        let today =
+            u64::from(now.wHour) * 3600 + u64::from(now.wMinute) * 60 + u64::from(now.wSecond);
+        let (hour, minute) = clock(today + wait);
+        write!(f, "{hour:02}:{minute:02}부터 받을 수 있습니다.")
     }
 }
 
 impl std::error::Error for Limited {}
 
-/// 공개한 릴리스가 없으면 `None`.
-fn latest(repo: &str) -> Result<Option<GithubRelease>> {
+/// 하루의 몇 초째인지를 시와 분으로 바꾼다. 막힌 시각을 알려 주지 않게 올림한다.
+fn clock(seconds: u64) -> (u64, u64) {
+    let minutes = seconds.div_ceil(60);
+    (minutes / 60 % 24, minutes % 60)
+}
+
+/// 1970년부터의 초.
+pub fn now() -> u64 {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH);
+    time.map_or(0, |time| time.as_secs())
+}
+
+/// 받기 페이지.
+pub fn page(repo: &str) -> String {
+    format!("https://github.com/{repo}/releases/latest")
+}
+
+fn site() -> &'static str {
+    net::TEST_SERVER.unwrap_or("https://github.com")
+}
+
+/// 최신 릴리스의 태그. 공개한 릴리스가 없으면 `None`.
+/// API와 달리 횟수에 걸리지 않게 받기 페이지가 넘겨주는 주소에서 읽는다.
+fn latest(repo: &str) -> Result<Option<String>> {
+    let (status, landed) = net::landing(&format!("{}/{repo}/releases/latest", site()))?;
+    match (tag_in(&landed), status) {
+        (Some(tag), _) => Ok(Some(tag)),
+        (None, 200 | 404) => Ok(None),
+        (None, other) => bail!("GitHub가 응답하지 않습니다({other})"),
+    }
+}
+
+/// 주소에 적힌 그대로의 태그.
+fn tag_in(url: &str) -> Option<String> {
+    let (_, tag) = url.split_once("/releases/tag/")?;
+    (!tag.is_empty()).then(|| tag.into())
+}
+
+/// 주소에서 `%2B`처럼 바꿔 적은 글자를 되돌린다.
+fn decode(text: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('%') {
+        bytes.extend(before.bytes());
+        match after.get(..2).map(|x| u8::from_str_radix(x, 16)) {
+            Some(Ok(byte)) => {
+                bytes.push(byte);
+                rest = &after[2..];
+            }
+            _ => {
+                bytes.push(b'%');
+                rest = after;
+            }
+        }
+    }
+    bytes.extend(rest.bytes());
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// 릴리스에서 받을 파일을 찾는다. 지난번에 본 태그면 저장해 둔 목록을 쓴다.
+fn find(repo: &str, tag: &str, pattern: &str, local: &str, known: &Known) -> Result<Asset> {
+    find_with(repo, tag, known, now(), list, |assets| {
+        choose(assets, pattern, local)
+    })
+}
+
+fn find_with(
+    repo: &str,
+    tag: &str,
+    known: &Known,
+    now: u64,
+    list: impl Fn(&str, &str) -> Result<Vec<Asset>>,
+    choose: impl Fn(&[Asset]) -> Result<Asset>,
+) -> Result<Asset> {
+    let open = || known.lock().unwrap_or_else(|error| error.into_inner());
+    let saved = open().0.get(repo).filter(|saved| saved.tag == tag).cloned();
+    if let Some(saved) = &saved
+        && now.saturating_sub(saved.time) < FRESH
+        && let Ok(asset) = choose(&saved.assets)
+    {
+        return Ok(asset);
+    }
+    match (list(repo, tag), saved) {
+        (Ok(assets), _) => {
+            // 파일을 올리는 중인 릴리스일 수 있어 받을 파일이 있을 때만 남긴다.
+            let asset = choose(&assets)?;
+            let tag = tag.into();
+            let listing = Listing {
+                tag,
+                time: now,
+                assets,
+            };
+            open().0.insert(repo.into(), listing);
+            Ok(asset)
+        }
+        (Err(_), Some(saved)) => choose(&saved.assets),
+        (Err(error), None) => Err(error),
+    }
+}
+
+/// 릴리스의 파일 목록. API가 막혔으면 받기 페이지에서 읽는다.
+fn list(repo: &str, tag: &str) -> Result<Vec<Asset>> {
+    list_api(repo, tag).or_else(|error| list_page(repo, tag).map_err(|_| error))
+}
+
+fn list_api(repo: &str, tag: &str) -> Result<Vec<Asset>> {
     let server = net::TEST_SERVER.unwrap_or("https://api.github.com");
-    let response = net::get(&format!("{server}/repos/{repo}/releases/latest"))?;
+    let response = net::get(&format!("{server}/repos/{repo}/releases/tags/{tag}"))?;
     match response.status {
-        200 => Ok(Some(
-            serde_json::from_str(&response.text()?).context("GitHub의 응답을 읽지 못했습니다")?,
-        )),
-        404 => Ok(None),
-        403 | 429 => Err(Limited.into()),
+        200 => {
+            let release: GithubRelease = serde_json::from_str(&response.text()?)
+                .context("GitHub의 응답을 읽지 못했습니다")?;
+            Ok(release.assets)
+        }
+        403 | 429 => {
+            let reset = response.header(w!("X-RateLimit-Reset"));
+            let reset = reset.and_then(|text| text.parse::<u64>().ok());
+            Err(Limited {
+                tag: tag.into(),
+                wait: reset.map(|time| time.saturating_sub(now())),
+            }
+            .into())
+        }
         other => bail!("GitHub가 응답하지 않습니다({other})"),
     }
 }
 
-fn check_github(target: &Target, installed: Option<&Installed>) -> Result<Checked> {
-    let release = latest(&target.spec.repo)?.context("공개한 릴리스가 없습니다.")?;
-    let local = target.exe.file_name().unwrap_or_default().to_string_lossy();
-    let asset = choose(&release.assets, &target.spec.asset, &local)?;
-    let digest = sha256(&asset);
+fn list_page(repo: &str, tag: &str) -> Result<Vec<Asset>> {
+    let response = net::get(&format!("{}/{repo}/releases/expanded_assets/{tag}", site()))?;
+    let assets = read_page(&response.text()?, site());
+    if response.status != 200 || assets.is_empty() {
+        bail!("받기 페이지를 읽지 못했습니다({})", response.status);
+    }
+    Ok(assets)
+}
+
+/// 받기 페이지의 링크와, 다음 링크가 나오기 전에 적힌 해시를 읽는다. 정확한 크기는 없다.
+fn read_page(html: &str, site: &str) -> Vec<Asset> {
+    let read = |part: &str| {
+        let (path, rest) = part.split_once('"')?;
+        let (_, file) = path.split_once("/releases/download/")?;
+        let hash = rest.split_once("sha256:").and_then(|x| x.1.get(..64));
+        let hash = hash.filter(|hash| hash.bytes().all(|x| x.is_ascii_hexdigit()));
+        Some(Asset {
+            name: decode(file.rsplit('/').next()?),
+            size: 0,
+            browser_download_url: format!("{site}{path}"),
+            digest: hash.map(|hash| format!("sha256:{hash}")),
+        })
+    };
+    html.split("href=\"").skip(1).filter_map(read).collect()
+}
+
+fn check_github(target: &Target, installed: Option<&Installed>, known: &Known) -> Result<Checked> {
+    let repo = &target.spec.repo;
+    let tag = latest(repo)?.context("공개한 릴리스가 없습니다.")?;
+    let version = decode(&tag);
     let hash = net::hash_file(&target.exe)?;
-    let same = digest == hash;
     let ours = installed.filter(|installed| installed.sha256 == hash);
-    let current = if same {
-        release.tag_name.clone()
-    } else if let Some(installed) = ours {
+    let current = if let Some(installed) = ours {
         installed.version.clone()
     } else if !target.spec.version_file.is_empty() {
         read_version(&target.exe.with_file_name(&target.spec.version_file)).unwrap_or_default()
     } else {
         exe::version(&target.exe).unwrap_or_default()
     };
+    // 버전만으로 최신인 것을 알면 파일 목록을 묻지 않는다.
+    if !current.is_empty() && !exe::newer(&version, &current) {
+        return Ok(Checked {
+            current,
+            found: None,
+        });
+    }
+    let local = target.exe.file_name().unwrap_or_default().to_string_lossy();
+    let asset = find(repo, &tag, &target.spec.asset, &local, known)?;
+    if sha256(&asset) == hash {
+        return Ok(Checked {
+            current: version,
+            found: None,
+        });
+    }
     // 버전을 모르는 exe는 게시된 파일과 다르면 옛 버전으로 본다.
-    let outdated = !same && (current.is_empty() || exe::newer(&release.tag_name, &current));
     Ok(Checked {
         current,
-        found: outdated.then_some(Release {
-            version: release.tag_name,
-            url: asset.browser_download_url,
-            file: asset.name,
-            size: asset.size,
-            sha256: digest,
-        }),
+        found: Some(release(version, asset)),
     })
+}
+
+fn release(version: String, asset: Asset) -> Release {
+    Release {
+        version,
+        sha256: sha256(&asset),
+        size: match asset.size {
+            0 => net::size(&asset.browser_download_url).unwrap_or(0),
+            size => size,
+        },
+        url: asset.browser_download_url,
+        file: asset.name,
+    }
 }
 
 fn sha256(asset: &Asset) -> String {
@@ -367,21 +559,16 @@ fn read_version(path: &Path) -> Option<String> {
 }
 
 /// 이 프로그램의 새 버전.
-pub fn check_self() -> Result<Option<Release>> {
-    let Some(release) = latest(SELF_REPO)? else {
+pub fn check_self(known: &Known) -> Result<Option<Release>> {
+    let Some(tag) = latest(SELF_REPO)? else {
         return Ok(None);
     };
-    if !exe::newer(&release.tag_name, env!("CARGO_PKG_VERSION")) {
+    let version = decode(&tag);
+    if !exe::newer(&version, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
-    let asset = choose(&release.assets, SELF_ASSET, "")?;
-    Ok(Some(Release {
-        sha256: sha256(&asset),
-        version: release.tag_name,
-        url: asset.browser_download_url,
-        file: asset.name,
-        size: asset.size,
-    }))
+    let asset = find(SELF_REPO, &tag, SELF_ASSET, "", known)?;
+    Ok(Some(release(version, asset)))
 }
 
 // ── Microsoft ──────────────────────────────────────────
@@ -686,5 +873,80 @@ mod tests {
             "Notepad4_HD_i18n_x64_v26.zip"
         ));
         assert!(glob("*.ini", "a b.INI"));
+    }
+
+    #[test]
+    fn 받기_페이지가_넘겨준_주소에서_태그를_읽는다() {
+        let tag = |url: &str| tag_in(&format!("https://github.com/a/b/releases{url}"));
+        assert_eq!(tag("/tag/v1.2.3").unwrap(), "v1.2.3");
+        // 공개한 릴리스가 없으면 목록으로 넘어간다.
+        assert_eq!(tag(""), None);
+        assert_eq!(tag("/tag/"), None);
+        for (text, plain) in [
+            ("cli%2Fv1.2%2B3", "cli/v1.2+3"),
+            ("%ED%95%9C 1%", "한 1%"),
+            ("100%가", "100%가"),
+        ] {
+            assert_eq!(decode(text), plain);
+        }
+    }
+
+    #[test]
+    fn 받기_페이지에서_파일과_해시를_읽는다() {
+        let (first, second) = ("a1".repeat(32), "b2".repeat(32));
+        let html = format!(
+            r#"<li><a href="/a/b/releases/download/v1/b-x64.exe" rel="nofollow">b-x64.exe</a>
+               <span>sha256:{first}</span><clipboard-copy value="sha256:{first}"></li>
+               <li><a href="/a/b/releases/download/v1/b.zip">b.zip</a><span>1.87 MB</span></li>
+               <li><a href="/a/b/archive/refs/tags/v1.zip">Source code</a> sha256:{second}</li>"#
+        );
+        let assets = read_page(&html, "https://github.com");
+        let names: Vec<&str> = assets.iter().map(|asset| &*asset.name).collect();
+        assert_eq!(names, ["b-x64.exe", "b.zip"]);
+        assert_eq!(sha256(&assets[0]), first);
+        let url = "https://github.com/a/b/releases/download/v1/b-x64.exe";
+        assert_eq!(assets[0].browser_download_url, url);
+        // 다른 파일의 해시를 가져오지 않는다.
+        assert_eq!(sha256(&assets[1]), "");
+        assert!(read_page("<html>오류</html>", "").is_empty());
+    }
+
+    #[test]
+    fn 같은_태그는_다시_묻지_않는다() {
+        let known = Known::default();
+        let asked = std::cell::Cell::new(0);
+        let find = |tag: &str, now: u64, answer: Option<&[&str]>| {
+            let list = |_: &str, _: &str| {
+                asked.set(asked.get() + 1);
+                answer.map(assets).context("막힘")
+            };
+            let pick = |assets: &[Asset]| choose(assets, "*.exe", "");
+            let result = find_with("a/b", tag, &known, now, list, pick);
+            (result.ok().map(|asset| asset.name), asked.replace(0))
+        };
+        let name = |name: &str| Some(name.to_string());
+        // 파일을 아직 올리지 않은 릴리스는 기억하지 않는다.
+        assert_eq!(find("v1", 0, Some(&["a.txt"])), (None, 1));
+        assert_eq!(find("v1", 0, Some(&["a.exe"])), (name("a.exe"), 1));
+        assert_eq!(find("v1", FRESH - 1, None), (name("a.exe"), 0));
+        assert_eq!(find("v2", 1, None), (None, 1));
+        assert_eq!(find("v2", 1, Some(&["b.exe"])), (name("b.exe"), 1));
+        // 하루가 지나면 다시 묻고, 막혔으면 저장해 둔 것을 쓴다.
+        assert_eq!(find("v2", FRESH + 1, None), (name("b.exe"), 1));
+        assert_eq!(find("v2", FRESH + 1, Some(&["c.exe"])), (name("c.exe"), 1));
+    }
+
+    #[test]
+    fn 막히면_버전과_받을_수_있는_시각을_알린다() {
+        let text = |wait| {
+            let tag = "v1%2B2".into();
+            Limited { tag, wait }.to_string()
+        };
+        for text in [text(Some(600)), text(None)] {
+            assert!(text.contains("v1+2") && text.contains(LIMITED), "{text}");
+        }
+        assert!(text(Some(600)).ends_with("부터 받을 수 있습니다."));
+        assert_eq!(clock(21 * 3600 + 35 * 60 + 1), (21, 36));
+        assert_eq!(clock(24 * 3600 + 60), (0, 1));
     }
 }

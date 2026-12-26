@@ -80,8 +80,11 @@ pub enum Lost {
 }
 
 pub fn get(url: &str) -> Result<Response> {
-    request(w!("GET"), url)
-        .with_context(|| format!("{}에 연결하지 못했습니다", host(url).unwrap_or(url)))
+    request(w!("GET"), url).with_context(|| unreachable(url))
+}
+
+fn unreachable(url: &str) -> String {
+    format!("{}에 연결하지 못했습니다", host(url).unwrap_or(url))
 }
 
 /// 내용은 받지 않고 크기만 알아본다.
@@ -91,6 +94,25 @@ pub fn size(url: &str) -> Result<u64> {
         bail!("서버가 거부했습니다({})", response.status);
     }
     Ok(response.length)
+}
+
+/// 내용은 받지 않고, 서버가 넘겨준 끝의 주소를 알아본다.
+pub fn landing(url: &str) -> Result<(u32, String)> {
+    let response = request(w!("HEAD"), url).with_context(|| unreachable(url))?;
+    let mut buffer = [0u16; 2048];
+    let mut size = size_of_val(&buffer) as u32;
+    // SAFETY: 버퍼의 크기를 함께 넘긴다.
+    unsafe {
+        WinHttpQueryOption(
+            response.request.handle.0,
+            WINHTTP_OPTION_URL,
+            Some(buffer.as_mut_ptr().cast()),
+            &mut size,
+        )?
+    };
+    let text = String::from_utf16_lossy(&buffer[..size as usize / 2]);
+    let landed = text.trim_end_matches('\0').to_string();
+    Ok((response.status, landed))
 }
 
 /// 넘어간 주소로 비밀값이 가지 않게 다른 주소로 넘기는 응답도 그대로 돌려준다.
@@ -218,6 +240,10 @@ fn header(request: &Request, kind: u32, name: PCWSTR) -> Option<String> {
 }
 
 impl Response {
+    pub fn header(&self, name: PCWSTR) -> Option<String> {
+        header(&self.request, WINHTTP_QUERY_CUSTOM, name)
+    }
+
     /// 조각마다 `f`를 부른다.
     fn read(&self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let mut buffer = vec![0u8; BUFFER];
