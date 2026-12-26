@@ -127,7 +127,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const MK_LBUTTON: usize = 1;
 
 /// 도움말로 여는 사용법 페이지.
-const HELP_PAGE: &str = "https://ham.hossam.kr/manual.html";
+const HELP_PAGE: &str = "https://hossam.kr/apps/hossam-app-manager/manual.html";
 
 /// 다른 스레드가 보낸 `Event`가 있다.
 const WM_WAKE: u32 = WM_APP + 1;
