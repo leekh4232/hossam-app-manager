@@ -6,7 +6,10 @@ use std::{
     sync::{
         RwLock, RwLockReadGuard,
         atomic::{AtomicBool, Ordering},
+        mpsc::{RecvTimeoutError, channel},
     },
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -110,7 +113,7 @@ fn run(
     if stop.stopped() {
         bail!("중지했습니다");
     }
-    git::fetch(repo).context("받지 못했습니다")?;
+    fetch(repo, stop)?;
     let ahead = {
         let _guard = stop.enter()?;
         // 인터넷을 기다리는 사이에 사용자가 작업했을 수 있어 다시 읽는다.
@@ -142,6 +145,22 @@ fn run(
         steps.push(format!("커밋 {ahead}개 올림"));
     }
     Ok(None)
+}
+
+/// 원격이 답하지 않아도 바로 중지한다. git을 강제로 끝내면 잠금 파일이 남을 수 있어 뒤에서 마치게 둔다.
+fn fetch(repo: &Path, stop: &Stop) -> Result<()> {
+    let (sender, receiver) = channel();
+    let path = repo.to_path_buf();
+    thread::spawn(move || {
+        let _ = sender.send(git::fetch(&path));
+    });
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result.context("받지 못했습니다"),
+            Err(RecvTimeoutError::Timeout) if !stop.stopped() => {}
+            Err(_) => bail!("중지했습니다"),
+        }
+    }
 }
 
 /// 모두 커밋하면 안 되는 파일이 있으면 실패한다.
@@ -474,16 +493,33 @@ mod tests {
     #[test]
     fn 저장소를_고치는_동안에는_끝내지_않는다() {
         let stop = Stop::default();
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             let guard = stop.enter().unwrap();
             let quit = scope.spawn(|| stop.wait());
             while !stop.stopped() {
-                std::thread::yield_now();
+                thread::yield_now();
             }
             assert!(!quit.is_finished());
             drop(guard);
         });
         assert!(stop.enter().is_err());
+    }
+
+    #[test]
+    fn 원격이_답하지_않아도_바로_중지한다() {
+        let place = place();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x.git", server.local_addr().unwrap());
+        run(&place.mine, &["remote", "set-url", "origin", &url]);
+        let stop = Stop::default();
+        thread::scope(|scope| {
+            let done = scope.spawn(|| sync(&place.mine, Mode::Sync, "자동", &stop));
+            let _silent = server.accept().unwrap();
+            let start = std::time::Instant::now();
+            stop.stop();
+            assert_eq!(done.join().unwrap().text, "중지했습니다");
+            assert!(start.elapsed() < Duration::from_secs(5));
+        });
     }
 
     #[test]
