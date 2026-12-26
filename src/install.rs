@@ -94,7 +94,8 @@ fn whole(target: &Target) -> bool {
 /// 바꿀 파일을 쓰고 있는 프로그램인가.
 pub fn blocks(target: &Target, running: &Path) -> bool {
     if !whole(target) {
-        return same_path(running, &target.exe);
+        let helper = |name: &String| same_path(running, &target.exe.with_file_name(name));
+        return same_path(running, &target.exe) || target.spec.helpers.iter().any(helper);
     }
     let Some(dir) = target.exe.parent() else {
         return false;
@@ -540,6 +541,20 @@ mod tests {
         assert_eq!(read(app.join(r"data\settings.json")), "옛것");
         assert!(blocks(&target, &app.join(r"BIN\code-tunnel.exe")));
         assert!(!blocks(&target, &app.join(r"data\x\y.exe")));
+    }
+
+    #[test]
+    fn 따로_켜진_도우미가_있으면_바꾸지_않는다() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        for name in ["a.exe", "b.exe", "c.exe"] {
+            write(&path(name), "옛것");
+        }
+        let mut target = target(path("a.exe"), Source::Github, &[]);
+        target.spec.helpers = vec!["b.exe".into()];
+        assert!(blocks(&target, &path("a.exe")));
+        assert!(blocks(&target, &path("b.exe")));
+        assert!(!blocks(&target, &path("c.exe")));
     }
 
     #[test]

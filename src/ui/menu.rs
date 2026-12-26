@@ -10,6 +10,7 @@ use hossam_app_manager::{
     catalog::{self, Entry, Kind},
     model::OpenWith,
     sync::Mode,
+    update,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -311,7 +312,7 @@ fn repo_rows(shared: &Shared, index: usize, path: Option<&Path>) -> Vec<Row> {
     }
     // 충돌처럼 여기서 풀지 못하는 일은 전용 프로그램에서 한다.
     let mut apps = shared.list.iter().filter(|x| x.kind == Kind::App);
-    if let Some(app) = apps.find(|app| app.target.to_lowercase().contains("hossam-repo-sync")) {
+    if let Some(app) = apps.find(|app| update::is_repo_sync(&app.target)) {
         let open = Action::Open {
             id: app.id.clone(),
             tile: false,

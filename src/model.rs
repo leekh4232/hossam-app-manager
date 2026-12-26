@@ -186,6 +186,9 @@ pub struct Update {
     /// exe에 버전이 없는 앱이 `version: 1.2.3`을 적어 두는 파일.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version_file: String,
+    /// 따로 켜져 있는, 같은 폴더의 프로그램. 이것이 켜져 있어도 업데이트하지 않는다.
+    #[serde(skip)]
+    pub helpers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

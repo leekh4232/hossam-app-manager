@@ -17,6 +17,7 @@ use crate::{
 
 pub const SELF_REPO: &str = "leekh4232/hossam-app-manager";
 const SELF_ASSET: &str = "hossam-app-manager-windows-x64.exe";
+const REPO_SYNC: &str = "leekh4232/hossam-repo-sync";
 
 /// 확인하고 설치하는 데 필요한 앱의 정보.
 #[derive(Debug, Clone)]
@@ -78,8 +79,27 @@ fn known(file: &str) -> Option<Update> {
             &[],
         ),
         "hossam repo sync.exe" | "hossam-repo-sync.exe" | "hossam-repo-sync-windows-x64.exe" => {
-            github("leekh4232/hossam-repo-sync", "", &[])
+            github(REPO_SYNC, "", &[])
         }
+        // 창을 닫아도 사이트를 띄우는 hsm.exe는 남는다.
+        "hossam site manager.exe" => Update {
+            helpers: vec!["hsm.exe".into()],
+            ..github(
+                "leekh4232/hossam-site-manager",
+                "hossam-site-manager-windows-x64.zip",
+                &[],
+            )
+        },
+        "hossam-firewall-gui.exe" => github(
+            "leekh4232/hossam-firewall",
+            "hossam-firewall-windows-x64.zip",
+            &[],
+        ),
+        "hossam-firewall.exe" => github(
+            "leekh4232/hossam-firewall",
+            "hossam-firewall-cli-windows-x64.zip",
+            &[],
+        ),
         _ if glob("autohotkey_*_setup.exe", &name) => github("AutoHotkey/AutoHotkey", "", &[]),
         _ => return None,
     })
@@ -133,9 +153,19 @@ pub fn to_text(update: Option<&Update>) -> String {
     }
 }
 
-pub fn known_text(path: &str) -> Option<String> {
+fn known_path(path: &str) -> Option<Update> {
     let file = Path::new(path.trim().trim_matches('"')).file_name()?;
-    known(&file.to_string_lossy()).map(|update| to_text(Some(&update)))
+    known(&file.to_string_lossy())
+}
+
+pub fn known_text(path: &str) -> Option<String> {
+    known_path(path).map(|update| to_text(Some(&update)))
+}
+
+/// Hossam Repo Sync인가. 바로 가기나 스크립트로 등록한 것은 경로에 든 이름으로 알아본다.
+pub fn is_repo_sync(path: &str) -> bool {
+    known_path(path).is_some_and(|update| update.repo == REPO_SYNC)
+        || path.to_lowercase().contains("hossam-repo-sync")
 }
 
 /// 편집 화면에 적은 글을 읽는다. 같은 곳이면 손으로 적어 둔 나머지 설정을 지킨다.
@@ -517,8 +547,15 @@ mod tests {
     }
 
     #[test]
-    fn 이름이_바뀐_앱도_출처와_받을_파일을_찾는다() {
-        let apps: [(&str, &[&str], &[&str], &str); 3] = [
+    fn 호쌤_앱의_출처와_받을_파일을_옛_이름으로도_찾는다() {
+        let firewall: &[&str] = &[
+            "hossam-firewall-cli-macos-arm64.zip",
+            "hossam-firewall-cli-windows-x64.zip",
+            "hossam-firewall-macos-arm64.zip",
+            "hossam-firewall-windows-x64.zip",
+            "SHA256SUMS.txt",
+        ];
+        let apps: [(&str, &[&str], &[&str], &str); 6] = [
             (
                 "leekh4232/hossam-soriamp",
                 &["Hossam SoriAmp.exe", "SoriAmp.exe"],
@@ -556,6 +593,27 @@ mod tests {
                 ],
                 "hossam-repo-sync-windows-x64.exe",
             ),
+            (
+                "leekh4232/hossam-site-manager",
+                &["Hossam Site Manager.exe"],
+                &[
+                    "hossam-site-manager-macos-arm64.zip",
+                    "hossam-site-manager-windows-x64.zip",
+                ],
+                "hossam-site-manager-windows-x64.zip",
+            ),
+            (
+                "leekh4232/hossam-firewall",
+                &["hossam-firewall-gui.exe"],
+                firewall,
+                "hossam-firewall-windows-x64.zip",
+            ),
+            (
+                "leekh4232/hossam-firewall",
+                &["hossam-firewall.exe"],
+                firewall,
+                "hossam-firewall-cli-windows-x64.zip",
+            ),
         ];
         for (repo, locals, released, wanted) in apps {
             for local in locals {
@@ -563,8 +621,11 @@ mod tests {
                 assert_eq!(spec.repo, repo);
                 let asset = choose(&assets(released), &spec.asset, local).unwrap();
                 assert_eq!(asset.name, wanted, "{local}");
+                assert_eq!(is_repo_sync(local), repo == REPO_SYNC, "{local}");
             }
         }
+        assert!(is_repo_sync(r"D:\apps\Hossam Repo Sync.exe"));
+        assert!(is_repo_sync(r"D:\apps\hossam-repo-sync.lnk"));
     }
 
     #[test]
