@@ -253,6 +253,7 @@ fn watching() -> bool {
 pub fn installed(id: String, outcome: Outcome) {
     let renamed = with(|app| {
         let mut renamed = None;
+        let done = matches!(outcome, Outcome::Done(_));
         let note = match outcome {
             Outcome::Done(done) => {
                 let state = &mut app.shared.state;
@@ -282,7 +283,10 @@ pub fn installed(id: String, outcome: Outcome) {
         let (text, warn, busy) = note;
         let note = Note { text, warn, busy };
         app.panel.updates.notes.insert(id.clone(), note);
-        app.reload_icon(&id);
+        // 이 프로그램은 목록에 없어, 바꾸지 못했을 때 아이콘을 버리면 다시 읽지 못한다.
+        if done {
+            app.reload_icon(&id);
+        }
         (renamed, app.store.save_state(&app.shared.state))
     });
     if let Some((renamed, saved)) = renamed {
