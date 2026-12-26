@@ -43,6 +43,7 @@ img { display: block; width: 100%; height: auto; }
 .hero > div { padding-bottom: clamp(28px, 5vw, 72px); }
 .lead { margin-top: 20px; max-width: 34em; color: var(--on-field-sub); font-size: clamp(1.05rem, 1.6vw, 1.25rem); }
 .get { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 20px; margin-top: 32px; color: var(--on-field-sub); font-size: 15px; line-height: 1.5; }
+.get a:not(.btn) { color: inherit; font-size: 17px; }
 .btn { display: inline-flex; align-items: center; min-height: 54px; padding: 0 26px; border-radius: 8px; background: var(--button); color: var(--button-ink); font-size: 17px; font-weight: 700; text-decoration: none; }
 .btn:hover { background: #ffe07f; }
 
