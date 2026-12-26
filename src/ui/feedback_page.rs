@@ -309,7 +309,9 @@ impl FeedbackPage {
             ],
             // 보내기 시작한 뒤에는 취소할 수 없다.
             Some(work) if matches!(work.stage, Stage::Posting) => Vec::new(),
-            Some(_) => vec![("취소", false, Action::StopFeedback)],
+            Some(_) => {
+                return widgets::stop_footer(ui, width, height, "", "취소", Action::StopFeedback);
+            }
         };
         widgets::footer(ui, width, height, ("", theme.sub), &buttons);
     }

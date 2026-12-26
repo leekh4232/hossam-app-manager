@@ -208,7 +208,9 @@ impl BackupPage {
                 ("백업 시작", true, Action::StartBackup),
                 ("취소", false, Action::Back),
             ],
-            State::Running(_) => &[("중지", false, Action::StopBackup)],
+            State::Running(_) => {
+                return widgets::stop_footer(ui, width, height, "", "중지", Action::StopBackup);
+            }
             State::Done(Ok(_)) => &[
                 ("폴더 열기", true, Action::RevealBackup),
                 ("닫기", false, Action::Back),

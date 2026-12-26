@@ -52,6 +52,25 @@ pub fn footer(
     ui.canvas.note(note, area, color);
 }
 
+/// 하던 일을 멈추는 단추만 있는 아래쪽 줄. 멈추면 `footer`의 단추가 바로 나오므로, 연달아 눌러도
+/// 다시 시작하지 않게 그 단추들이 오지 않는 왼쪽 끝에 둔다.
+pub fn stop_footer(
+    ui: &mut Surface,
+    width: f32,
+    height: f32,
+    note: &str,
+    text: &str,
+    action: Action,
+) {
+    let y = height - 57.0;
+    ui.line(0.0, y, width);
+    let size = ui.button_width(text);
+    ui.button(rect(16.0, y + 13.0, size, 32.0), text, false, action);
+    let left = 16.0 + size + 12.0;
+    let area = rect(left, y + 9.0, width - 16.0 - left, 40.0);
+    ui.canvas.note(note, area, ui.theme.sub);
+}
+
 /// 여러 값 가운데 하나를 고르는 줄.
 pub fn segments(ui: &mut Surface, area: Rect, items: &[(&str, bool, Action)]) {
     let theme = ui.theme;

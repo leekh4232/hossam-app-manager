@@ -143,6 +143,10 @@ pub fn install(
         if busy(target) {
             return Err(Busy.into());
         }
+        // 압축을 푸는 동안 중지했을 수 있다. 바꾸기 시작하면 끝까지 한다.
+        if !progress(release.size, release.size) {
+            bail!("중지했습니다");
+        }
         put(store, target, release, &package)
     })();
     let _ = clear(&work);

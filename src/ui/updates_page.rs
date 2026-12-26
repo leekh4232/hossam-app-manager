@@ -298,8 +298,14 @@ impl UpdatesPage {
                 if !progress(id, 0, 0, 0) {
                     break;
                 }
-                if close && !exe::close(|path| install::blocks(&target, path), CLOSING) {
-                    let text = "닫히지 않아 건너뛰었습니다. 직접 닫고 다시 해 보세요.";
+                let blocks = |path: &Path| install::blocks(&target, path);
+                let stopped = || stop.load(Ordering::Relaxed);
+                if close && !exe::close(blocks, CLOSING, stopped) {
+                    let text = if stopped() {
+                        "중지했습니다"
+                    } else {
+                        "닫히지 않아 건너뛰었습니다. 직접 닫고 다시 해 보세요."
+                    };
                     notifier.send(Event::Installed(id.into(), Outcome::Failed(text.into())));
                     continue;
                 }
@@ -586,7 +592,9 @@ impl UpdatesPage {
                 note = "중지하는 중".into();
                 vec![]
             }
-            Some(Job::Install { .. }) => vec![("중지", false, Action::StopUpdate)],
+            Some(Job::Install { .. }) => {
+                return widgets::stop_footer(ui, width, height, "", "중지", Action::StopUpdate);
+            }
             None if picked.is_empty() => vec![check],
             None => {
                 if picked.iter().any(|id| id == selfupdate::ID) {

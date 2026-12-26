@@ -239,8 +239,8 @@ extern "system" fn find_window(window: HWND, found: LPARAM) -> BOOL {
 }
 
 /// 창에 닫으라고 알리고 모두 끝날 때까지 기다린다. 저장할 내용이 있으면 그 앱이 사용자에게 묻는다.
-/// 강제로 끝내지 않으므로 시간 안에 닫히지 않으면 `false`.
-pub fn close(busy: impl Fn(&Path) -> bool, limit: Duration) -> bool {
+/// 강제로 끝내지 않으므로 시간 안에 닫히지 않거나 기다리는 동안 `stopped`가 되면 `false`.
+pub fn close(busy: impl Fn(&Path) -> bool, limit: Duration, stopped: impl Fn() -> bool) -> bool {
     let find = || -> Vec<u32> {
         let list = running().into_iter();
         list.filter(|(_, path)| busy(path)).map(|x| x.0).collect()
@@ -250,10 +250,10 @@ pub fn close(busy: impl Fn(&Path) -> bool, limit: Duration) -> bool {
     let _ = unsafe { EnumWindows(Some(ask_close), LPARAM(&raw const ids as isize)) };
     let start = Instant::now();
     while !find().is_empty() {
-        if start.elapsed() > limit {
+        if stopped() || start.elapsed() > limit {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(100));
     }
     true
 }
@@ -312,5 +312,17 @@ mod tests {
         let own = std::env::current_exe().unwrap();
         assert!(running().iter().any(|(_, path)| *path == own));
         assert!(!signed_by_microsoft(&own));
+    }
+
+    #[test]
+    fn 닫히기를_기다리는_동안에도_중지한다() {
+        let own = std::env::current_exe().unwrap();
+        let start = Instant::now();
+        assert!(!close(
+            |path| path == own,
+            Duration::from_secs(60),
+            || { start.elapsed() > Duration::from_millis(200) }
+        ));
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

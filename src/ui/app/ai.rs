@@ -757,7 +757,7 @@ fn close(path: &Path, name: &str) -> Done {
     if !exe::running().iter().any(|(_, running)| is_it(running)) {
         bail!("{name}은(는) 켜져 있지 않습니다.");
     }
-    if !exe::close(is_it, CLOSING) {
+    if !exe::close(is_it, CLOSING, || false) {
         bail!(
             "{name}이(가) 아직 닫히지 않았습니다. 저장할지 묻는 창에 사용자가 답해야 할 수 있습니다."
         );

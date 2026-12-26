@@ -405,18 +405,19 @@ impl ReposPage {
         ui.clip(None);
         self.scroll.draw(ui, width);
 
+        let note = self.summary();
+        if self.syncing.as_ref().is_some_and(|stop| !stop.stopped()) {
+            return widgets::stop_footer(ui, width, height, &note, "중지", Action::StopSync);
+        }
         let idle = [
             ("동기화", true, Action::Sync),
             ("원격 확인", false, Action::Fetch),
         ];
-        let stop = [("중지", false, Action::StopSync)];
-        let buttons = match &self.syncing {
-            Some(stop) if stop.stopped() => &[],
-            Some(_) => &stop[..],
-            None if self.busy() || self.repos.is_empty() => &[],
-            None => &idle[..],
+        let buttons = if self.syncing() || self.busy() || self.repos.is_empty() {
+            &[]
+        } else {
+            &idle[..]
         };
-        let note = self.summary();
         widgets::footer(ui, width, height, (&note, theme.sub), buttons);
     }
 
