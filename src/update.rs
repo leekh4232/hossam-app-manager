@@ -70,13 +70,13 @@ fn known(file: &str) -> Option<Update> {
             &["*.ini"],
         ),
         // 아래 두 앱은 켜질 때나 스스로 업데이트할 때 받은 파일의 이름을 바꾼다.
-        "hossam text2epub.exe" | "hossam-text2epub-windows-x64.exe" | "txt2epub-windows-x64.exe" => {
-            github(
-                "leekh4232/hossam-text2epub",
-                "Hossam-Text2Epub-windows-x64.exe",
-                &[],
-            )
-        }
+        "hossam text2epub.exe"
+        | "hossam-text2epub-windows-x64.exe"
+        | "txt2epub-windows-x64.exe" => github(
+            "leekh4232/hossam-text2epub",
+            "Hossam-Text2Epub-windows-x64.exe",
+            &[],
+        ),
         "hossam repo sync.exe" | "hossam-repo-sync.exe" | "hossam-repo-sync-windows-x64.exe" => {
             github("leekh4232/hossam-repo-sync", "", &[])
         }
