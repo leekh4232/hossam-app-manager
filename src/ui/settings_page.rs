@@ -48,7 +48,7 @@ impl SettingsPage {
             Choice {
                 title: "Windows에 로그인할 때 켜기",
                 detail: if elsewhere {
-                    "다른 폴더의 앱이 등록되어 있습니다. 켜면 바꿉니다"
+                    "다른 폴더의 앱이 켜집니다. 누르면 바꿉니다"
                 } else {
                     "이 PC에만 적용합니다"
                 },
@@ -72,7 +72,7 @@ impl SettingsPage {
             },
             Choice {
                 title: "켤 때 모두 업데이트하기",
-                detail: "이 프로그램도 포함합니다. 켜져 있는 앱은 건너뜁니다",
+                detail: "이 앱도 업데이트하고, 켜진 앱은 건너뜁니다",
                 on: settings.update_on_startup,
                 warn: false,
                 action: Action::ToggleUpdateOnStartup,
@@ -106,7 +106,7 @@ impl SettingsPage {
             let (detail, color) = if shared.capturing == Some(slot) {
                 ("Esc 취소, Delete 지우기", theme.sub)
             } else if shared.blocked.contains(value) {
-                ("다른 프로그램이 쓰고 있습니다", theme.warn)
+                ("다른 앱이 쓰고 있습니다", theme.warn)
             } else {
                 (detail, theme.sub)
             };

@@ -54,6 +54,10 @@ pub struct ReposPage {
     fetching: bool,
     /// 지금 작업의 번호. 앞서 시작한 작업이 늦게 보낸 결과를 버린다.
     round: usize,
+    /// 줄마다 위치와 높이.
+    rows: Vec<(f32, f32)>,
+    /// 다음에 그릴 때 보이게 할 저장소.
+    reveal: Option<usize>,
     pub scroll: Scroll,
 }
 
@@ -238,7 +242,7 @@ impl ReposPage {
         // 확인할 저장소가 화면 밖에 있으면 놓치기 쉽다.
         let first = self.notes.iter().filter(|(_, note)| note.1);
         if let Some(index) = first.map(|(index, _)| *index).min() {
-            self.scroll.reveal(ROW * index as f32, ROW);
+            self.reveal = Some(index);
         }
         self.result.clone_from(&text);
         (text, bad > 0)
@@ -392,14 +396,27 @@ impl ReposPage {
                 .text(text, Font::Body, area, theme.sub, Align::Center);
         }
         let area = rect(8.0, TOP, width - 16.0, (height - 57.0 - TOP).max(0.0));
-        self.scroll.place(area, ROW * self.repos.len() as f32 + 8.0);
+        let mut bottom = 0.0;
+        self.rows = (0..self.repos.len())
+            .map(|index| {
+                let (note, warn) = self.note(index);
+                let size = columns.behind.1 - columns.name.0;
+                let tall = ROW - 16.0 + widgets::detail_height(ui, (&note, warn), size);
+                bottom += tall;
+                (bottom - tall, tall)
+            })
+            .collect();
+        self.scroll.place(area, bottom + 8.0);
+        if let Some((y, tall)) = self.reveal.take().and_then(|index| self.rows.get(index)) {
+            self.scroll.reveal(*y, *tall);
+        }
         ui.clip(Some(area));
-        for index in 0..self.repos.len() {
-            let y = area.top + ROW * index as f32 - self.scroll.offset;
-            if y < area.bottom && y + ROW > area.top {
-                let area = rect(8.0, y, width - 16.0, ROW);
+        for (index, (y, tall)) in self.rows.iter().enumerate() {
+            let y = area.top + y - self.scroll.offset;
+            if y < area.bottom && y + tall > area.top {
+                let area = rect(8.0, y, width - 16.0, *tall);
                 ui.hot(area, 6.0, Action::Repo(index), true);
-                self.draw_row(ui, index, y, &columns);
+                self.draw_row(ui, index, (y, *tall), &columns);
             }
         }
         ui.clip(None);
@@ -421,7 +438,7 @@ impl ReposPage {
         widgets::footer(ui, width, height, (&note, theme.sub), buttons);
     }
 
-    fn draw_row(&self, ui: &Surface, index: usize, y: f32, columns: &Columns) {
+    fn draw_row(&self, ui: &Surface, index: usize, (y, tall): (f32, f32), columns: &Columns) {
         let theme = ui.theme;
         let repo = &self.repos[index];
         let cell = |(left, right): (f32, f32)| rect(left, y + 6.0, right - left, 20.0);
@@ -449,16 +466,15 @@ impl ReposPage {
             }
         }
         let (note, warn) = self.note(index);
-        let color = if warn { theme.warn } else { theme.sub };
         let (left, right) = (columns.name.0, columns.behind.1);
-        let area = rect(left, y + 27.0, right - left, 16.0);
-        ui.canvas.text(&note, Font::Small, area, color, Align::Left);
+        let area = rect(left, y + 27.0, right - left, tall - ROW + 16.0);
+        widgets::detail(ui, (&note, warn), area);
     }
 
     /// 화살표 키로 오르내릴 자리.
     pub fn stops(&self) -> Vec<(f32, f32, Action)> {
-        (0..self.repos.len())
-            .map(|index| (ROW * index as f32, ROW, Action::Repo(index)))
+        let rows = self.rows.iter().enumerate();
+        rows.map(|(index, (y, tall))| (*y, *tall, Action::Repo(index)))
             .collect()
     }
 }

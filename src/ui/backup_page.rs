@@ -177,7 +177,7 @@ impl BackupPage {
         let (heading, note) = match &self.state {
             State::Form => (
                 "앱 폴더 백업",
-                "이 앱과 설정을 포함해 폴더 전체를 파일 하나로 만듭니다.",
+                "앱과 설정이 든 폴더 전체를 파일 하나로 만듭니다.",
             ),
             State::Running(_) => ("백업하는 중", "창을 닫아도 계속 진행합니다."),
             State::Done(Ok(report)) if report.failed.is_empty() => {

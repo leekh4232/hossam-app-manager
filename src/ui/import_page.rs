@@ -103,7 +103,7 @@ impl ImportPage {
 
     pub fn draw(&mut self, ui: &mut Surface, width: f32, height: f32) {
         let theme = ui.theme;
-        let note = "고른 폴더를 그룹으로 만듭니다. 원본은 바꾸지 않습니다.";
+        let note = "고른 폴더를 그룹으로 만들고 원본은 그대로 둡니다.";
         widgets::heading(ui, "브라우저 즐겨찾기 가져오기", note, width);
         if self.sources.is_empty() {
             let text = "Chrome과 Edge에서 즐겨찾기를 찾지 못했습니다.";

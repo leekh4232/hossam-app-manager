@@ -126,7 +126,7 @@ impl AiPage {
             y += ROW;
         }
         let text = if self.copied {
-            "복사했습니다. 그 프로그램의 MCP 설정에 붙여 넣으세요"
+            "복사했으니 MCP 설정에 붙여 넣으세요"
         } else if self.links.is_none() {
             "설치된 AI 프로그램을 찾는 중입니다"
         } else {

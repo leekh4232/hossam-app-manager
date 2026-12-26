@@ -31,6 +31,25 @@ pub fn label(ui: &Surface, text: &str, y: f32, width: f32) {
         .text(text, Font::Label, area, ui.theme.sub, Align::Left);
 }
 
+/// 목록 한 줄의 아래쪽에 적는 작은 글의 높이. 문제를 알리는 글은 해결 방법까지 보이게 여러 줄로 적는다.
+pub fn detail_height(ui: &Surface, (text, warn): (&str, bool), width: f32) -> f32 {
+    let tall = if warn {
+        ui.canvas.height(text, Font::Small, width)
+    } else {
+        0.0
+    };
+    tall.max(16.0)
+}
+
+pub fn detail(ui: &Surface, (text, warn): (&str, bool), area: Rect) {
+    if warn {
+        ui.canvas.paragraph(text, Font::Small, area, ui.theme.warn);
+    } else {
+        ui.canvas
+            .text(text, Font::Small, area, ui.theme.sub, Align::Left);
+    }
+}
+
 /// 아래쪽 단추 줄. 단추는 오른쪽부터 적는다.
 pub fn footer(
     ui: &mut Surface,
@@ -271,5 +290,22 @@ impl Scroll {
             let area = rect(width - 7.0, thumb.top, 4.0, thumb.bottom - thumb.top);
             ui.canvas.fill(area, 2.0, color);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::HWND;
+
+    use super::*;
+    use crate::ui::{canvas::Gfx, theme::Theme};
+
+    #[test]
+    fn 문제를_알리는_글만_여러_줄로_적는다() {
+        let ui = Surface::new(Gfx::new().unwrap(), HWND::default(), Theme::system());
+        let text = "원격 저장소에 로그인하지 못했습니다. 터미널에서 git fetch를 한 번 실행해 로그인하세요.";
+        assert!(detail_height(&ui, (text, true), 280.0) >= 30.0);
+        assert_eq!(detail_height(&ui, (text, false), 280.0), 16.0);
+        assert_eq!(detail_height(&ui, ("", true), 280.0), 16.0);
     }
 }

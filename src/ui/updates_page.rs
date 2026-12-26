@@ -53,7 +53,8 @@ pub struct UpdatesPage {
     manual: HashMap<String, String>,
     work: Option<Work>,
     pub scroll: Scroll,
-    rows: Vec<(f32, Row)>,
+    /// 줄마다 위치와 높이.
+    rows: Vec<(f32, f32, Row)>,
 }
 
 pub struct Note {
@@ -518,7 +519,7 @@ impl UpdatesPage {
 
     /// 화면 읽기 프로그램에 알릴 글.
     pub fn describe(&self, id: &str) -> String {
-        let mut lines = self.rows.iter().filter_map(|(_, row)| match row {
+        let mut lines = self.rows.iter().filter_map(|(.., row)| match row {
             Row::App(line) if line.id == id => Some(line),
             _ => None,
         });
@@ -554,23 +555,23 @@ impl UpdatesPage {
             .lines(shared)
             .into_iter()
             .map(|row| {
-                let top = y;
-                y += row.height();
-                (top, row)
+                let (top, tall) = (y, row.height(ui, width));
+                y += tall;
+                (top, tall, row)
             })
             .collect();
         let top = 112.0;
         let area = rect(8.0, top, width - 16.0, (height - 57.0 - top).max(0.0));
         self.scroll.place(area, y + 8.0);
         ui.clip(Some(area));
-        for (y, row) in &self.rows {
+        for (y, tall, row) in &self.rows {
             let y = area.top + y - self.scroll.offset;
-            if y >= area.bottom || y + row.height() <= area.top {
+            if y >= area.bottom || y + tall <= area.top {
                 continue;
             }
             match row {
                 Row::Heading(text) => widgets::label(ui, text, y + 10.0, width),
-                Row::App(line) => draw_line(ui, shared, line, y, width),
+                Row::App(line) => draw_line(ui, shared, line, (y, *tall), width),
             }
         }
         ui.clip(None);
@@ -610,12 +611,12 @@ impl UpdatesPage {
     /// 화살표 키로 오르내릴 자리.
     pub fn stops(&self) -> Vec<(f32, f32, Action)> {
         let mut stops = Vec::new();
-        for (y, row) in &self.rows {
+        for (y, tall, row) in &self.rows {
             if let Row::App(line) = row {
                 let pick = line.picked.map(|_| Action::PickUpdate(line.id.clone()));
                 let button = line.button.as_ref().map(|button| button.1.clone());
                 let actions = pick.into_iter().chain(button);
-                stops.extend(actions.map(|action| (*y, ROW, action)));
+                stops.extend(actions.map(|action| (*y, *tall, action)));
             }
         }
         stops
@@ -623,43 +624,51 @@ impl UpdatesPage {
 }
 
 impl Row {
-    fn height(&self) -> f32 {
+    fn height(&self, ui: &Surface, width: f32) -> f32 {
         match self {
             Row::Heading(_) => HEADING,
-            Row::App(_) => ROW,
+            Row::App(line) => {
+                let (left, right) = line.sides(ui, width);
+                let detail = (&*line.detail, line.warn);
+                ROW - 16.0 + widgets::detail_height(ui, detail, right - left)
+            }
         }
     }
 }
 
-fn draw_line(ui: &mut Surface, shared: &Shared, line: &Line, y: f32, width: f32) {
+impl Line {
+    /// 이름과 설명이 들어갈 자리의 왼쪽과 오른쪽.
+    fn sides(&self, ui: &Surface, width: f32) -> (f32, f32) {
+        let left = if self.picked.is_some() { 82.0 } else { 52.0 };
+        let button = self.button.as_ref();
+        let button = button.map_or(0.0, |(text, _)| ui.button_width(text) + 2.0);
+        (left, width - 16.0 - button)
+    }
+}
+
+fn draw_line(ui: &mut Surface, shared: &Shared, line: &Line, (y, tall): (f32, f32), width: f32) {
     let theme = ui.theme;
-    let mut left = 16.0;
+    let (left, right) = line.sides(ui, width);
     if let Some(on) = line.picked {
-        let area = rect(8.0, y, width - 16.0, ROW);
+        let area = rect(8.0, y, width - 16.0, tall);
         ui.hot(area, 6.0, Action::PickUpdate(line.id.clone()), false);
         widgets::check_mark(ui, rect(16.0, y + 18.0, 18.0, 18.0), on, false);
-        left = 46.0;
     }
-    let icon = rect(left, y + 15.0, 24.0, 24.0);
+    let icon = rect(left - 36.0, y + 15.0, 24.0, 24.0);
     match shared.icons.get(&line.id) {
         Some(pixels) => ui.canvas.image(&line.id, pixels, icon),
         None => ui.glyph(glyph::FILE, Font::IconLarge, icon, theme.sub),
     }
-    left += 36.0;
-    let mut right = width - 16.0;
     if let Some((text, action)) = &line.button {
         let size = ui.button_width(text) - 8.0;
-        let area = rect(right - size, y + 12.0, size, 30.0);
+        let area = rect(right + 10.0, y + 12.0, size, 30.0);
         ui.button(area, text, false, action.clone());
-        right -= size + 10.0;
     }
     let area = rect(left, y + 8.0, right - left, 20.0);
     ui.canvas
         .text(&line.name, Font::Body, area, theme.ink, Align::Left);
-    let color = if line.warn { theme.warn } else { theme.sub };
-    let area = rect(left, y + 28.0, right - left, 16.0);
-    ui.canvas
-        .text(&line.detail, Font::Small, area, color, Align::Left);
+    let area = rect(left, y + 28.0, right - left, tall - ROW + 16.0);
+    widgets::detail(ui, (&line.detail, line.warn), area);
     if let Some(ratio) = line.progress {
         let full = right - left;
         let bar = |size: f32| rect(left, y + 48.0, size, 3.0);
