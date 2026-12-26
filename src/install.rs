@@ -67,6 +67,11 @@ fn working(store: &Store, id: &str) -> PathBuf {
     working_all(store).join(format!("{}.working", folder_name(id)))
 }
 
+/// 새 버전을 받아 푸는 곳.
+fn incoming(store: &Store) -> PathBuf {
+    store.data_dir().join("update")
+}
+
 /// id로 만든 폴더 이름. 손으로 고친 id가 `..`이나 `con`이어도 다른 폴더를 가리키지 않는다.
 fn folder_name(id: &str) -> String {
     let safe = id.chars().map(|ch| match ch {
@@ -77,14 +82,11 @@ fn folder_name(id: &str) -> String {
     format!("app-{}", safe.collect::<String>())
 }
 
-/// 도중에 끊긴 작업을 처음 상태로 돌리고, 남은 옛 파일을 지운다. 프로그램을 켤 때 한 번 부른다.
+/// 도중에 끊긴 작업을 처음 상태로 돌리고, 남은 옛 파일과 받던 새 버전을 지운다. 프로그램을 켤 때 한 번 부른다.
 /// 0.1.4까지는 앱마다 이전 버전을 여기에 보관했다.
 pub fn recover_all(store: &Store) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(working_all(store)) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
+    let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+    let failed: Vec<String> = entries(working_all(store))
         .filter_map(|entry| {
             let path = entry.path();
             if path.extension().is_some_and(|x| x == "working")
@@ -95,7 +97,16 @@ pub fn recover_all(store: &Store) -> Vec<String> {
             let _ = clear(&path);
             None
         })
-        .collect()
+        .collect();
+    // 되돌리지 못했으면 다음에 다시 할 수 있게 그대로 둔다. `self`는 이 프로그램의 것이다.
+    if failed.is_empty() {
+        for entry in entries(incoming(store)) {
+            if entry.file_name().to_string_lossy().starts_with("app-") {
+                let _ = clear(&entry.path());
+            }
+        }
+    }
+    failed
 }
 
 /// VS Code는 버전마다 이름이 다른 폴더를 쓴다. 덮어쓰기만 하면 옛 폴더가 쌓이므로 통째로 바꾼다.
@@ -147,10 +158,7 @@ pub fn install(
         return Err(Busy.into());
     }
     recover(&working(store, &target.id))?;
-    let work = store
-        .data_dir()
-        .join("update")
-        .join(folder_name(&target.id));
+    let work = incoming(store).join(folder_name(&target.id));
     clear(&work)?;
     fs::create_dir_all(&work)?;
     let result = (|| {
@@ -803,6 +811,15 @@ mod tests {
         assert_eq!(read(app.join("a.exe")), "옛것");
         assert_eq!(read(new.join("a.exe")), "새것");
 
+        let download = incoming(&store).join("app-a").join("download");
+        let own = incoming(&store).join("self").join("download");
+        write(&download, "받던 것");
+        write(&own, "이 프로그램의 새 버전");
+        write(&old.join(UNDO), "깨진 기록");
+        assert_eq!(recover_all(&store).len(), 1);
+        assert!(download.exists());
+        clear(&old).unwrap();
+
         // 새 a.exe까지 넣고 b.dll은 옮기기 전에 PC가 꺼진 상태.
         undo.placed.pop();
         swap(&old, &undo).unwrap();
@@ -811,7 +828,7 @@ mod tests {
         assert!(recover_all(&store).is_empty());
         assert_eq!(read(app.join("a.exe")), "옛것");
         assert_eq!(read(app.join("b.dll")), "옛것");
-        assert!(!old.exists());
+        assert!(!old.exists() && !download.exists() && own.exists());
 
         // 다 바꾸고 옛 파일을 지우기 전에 꺼진 상태와, 예전에 보관한 이전 버전.
         write(&old.join("a.exe"), "더 옛것");
