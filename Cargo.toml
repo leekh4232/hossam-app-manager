@@ -1,6 +1,6 @@
 [package]
 name = "hossam-app-manager"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 description = "Windows 전용 휴대용 앱 실행기"
 repository = "https://github.com/leekh4232/hossam-app-manager"
