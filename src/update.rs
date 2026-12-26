@@ -64,9 +64,22 @@ fn known(file: &str) -> Option<Update> {
                 &["config.yaml", "*.kv", "plugins", "logs"],
             )
         },
-        "soriamp.exe" => github("leekh4232/soriamp", "SoriAmp-Windows-*.zip", &["*.ini"]),
-        "txt2epub-windows-x64.exe" => github("leekh4232/txt2epub", "", &[]),
-        "hossam-repo-sync-windows-x64.exe" => github("leekh4232/hossam-repo-sync", "", &[]),
+        "hossam soriamp.exe" | "soriamp.exe" => github(
+            "leekh4232/hossam-soriamp",
+            "Hossam-SoriAmp-Windows-*.zip",
+            &["*.ini"],
+        ),
+        // 아래 두 앱은 켜질 때나 스스로 업데이트할 때 받은 파일의 이름을 바꾼다.
+        "hossam text2epub.exe" | "hossam-text2epub-windows-x64.exe" | "txt2epub-windows-x64.exe" => {
+            github(
+                "leekh4232/hossam-text2epub",
+                "Hossam-Text2Epub-windows-x64.exe",
+                &[],
+            )
+        }
+        "hossam repo sync.exe" | "hossam-repo-sync.exe" | "hossam-repo-sync-windows-x64.exe" => {
+            github("leekh4232/hossam-repo-sync", "", &[])
+        }
         _ if glob("autohotkey_*_setup.exe", &name) => github("AutoHotkey/AutoHotkey", "", &[]),
         _ => return None,
     })
@@ -501,6 +514,57 @@ mod tests {
         assert_eq!(pick(&names, &pattern, "mpc-be64.exe").unwrap(), names[1]);
         assert!(pick(&["a-x64.zip", "b-x64.zip"], "", "c.exe").is_err());
         assert!(pick(&["a.tar.gz", "a-arm64.zip"], "", "a.exe").is_err());
+    }
+
+    #[test]
+    fn 이름이_바뀐_앱도_출처와_받을_파일을_찾는다() {
+        let apps: [(&str, &[&str], &[&str], &str); 3] = [
+            (
+                "leekh4232/hossam-soriamp",
+                &["Hossam SoriAmp.exe", "SoriAmp.exe"],
+                &[
+                    "Hossam-SoriAmp-0.5.1.zip",
+                    "Hossam-SoriAmp-Windows-0.5.1.zip",
+                    "Hossam-SoriAmp-Windows-0.5.1.zip.sha256",
+                ],
+                "Hossam-SoriAmp-Windows-0.5.1.zip",
+            ),
+            (
+                "leekh4232/hossam-text2epub",
+                &[
+                    "Hossam Text2Epub.exe",
+                    "Hossam-Text2Epub-windows-x64.exe",
+                    "txt2epub-windows-x64.exe",
+                ],
+                &[
+                    "Hossam-Text2Epub-macos-arm64.zip",
+                    "Hossam-Text2Epub-windows-x64.exe",
+                    "txt2epub-windows-x64.exe",
+                ],
+                "Hossam-Text2Epub-windows-x64.exe",
+            ),
+            (
+                "leekh4232/hossam-repo-sync",
+                &[
+                    "Hossam Repo Sync.exe",
+                    "hossam-repo-sync.exe",
+                    "hossam-repo-sync-windows-x64.exe",
+                ],
+                &[
+                    "hossam-repo-sync-macos-arm64.zip",
+                    "hossam-repo-sync-windows-x64.exe",
+                ],
+                "hossam-repo-sync-windows-x64.exe",
+            ),
+        ];
+        for (repo, locals, released, wanted) in apps {
+            for local in locals {
+                let spec = known(local).unwrap();
+                assert_eq!(spec.repo, repo);
+                let asset = choose(&assets(released), &spec.asset, local).unwrap();
+                assert_eq!(asset.name, wanted, "{local}");
+            }
+        }
     }
 
     #[test]
